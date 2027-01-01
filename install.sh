@@ -50,7 +50,7 @@ fi
 # --- Make launchers executable ---
 chmod +x run.sh pincracker.py || warn "Could not chmod scripts; run 'python pincracker.py' directly."
 
-# --- Verify adb ---
+# --- Verify adb (informational; adb is only needed for Mode A) ---
 printf '[STEP] Verifying adb...\n'
 if adb version; then
     ok "adb is ready."
@@ -58,7 +58,12 @@ else
     warn "adb version failed; check 'pkg install android-tools' and see the README."
 fi
 
-printf '\n=== Setup complete ===\n'
-echo "Run:  ./run.sh"
-echo "Check: ./run.sh --diagnose"
-echo "Test:  ./run.sh --dry-run"
+# --- Self-test (must be the last step) ---
+printf '\n[STEP] Running the self-test (8 checks)...\n\n'
+if python pincracker.py --self-test; then
+    printf '\n\033[1;32m✓ Installation verified — run ./run.sh\033[0m\n'
+else
+    printf '\n[FAIL] Self-test reported a failure. Fix the items above, then run:\n'
+    printf '       ./run.sh --self-test\n'
+    exit 1
+fi
