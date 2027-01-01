@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# One-command Termux setup for PinCracker-Termux. Safe to re-run anytime.
+set -e
+
+warn() { printf '[WARN] %s\n' "$*"; }
+ok()   { printf '[OK]   %s\n' "$*"; }
+
+printf '\n=== PinCracker-Termux installer ===\n\n'
+
+# --- Termux check (mandatory) ---
+if ! command -v pkg >/dev/null 2>&1; then
+    echo "This installer must be run inside Termux on Android."
+    echo "Install Termux from F-Droid (https://f-droid.org/packages/com.termux/)"
+    echo "or from https://github.com/termux/termux-app/releases, then re-run ./install.sh"
+    exit 1
+fi
+ok "Termux detected."
+
+# --- System packages ---
+printf '[STEP] Updating package lists and upgrading installed packages...\n'
+pkg update -y && pkg upgrade -y || warn "pkg update/upgrade had an issue; continuing."
+
+printf '[STEP] Installing python, android-tools (adb) and git...\n'
+pkg install -y python android-tools git || warn "pkg install had an issue; continuing."
+
+# --- Python dependencies ---
+printf '[STEP] Installing Python dependencies from requirements.txt...\n'
+if command -v pip >/dev/null 2>&1; then
+    pip install -r requirements.txt || warn "pip install failed — the tool still runs in plain-text mode without rich."
+else
+    warn "pip not found; skipping Python dependencies (plain-text fallback still works)."
+fi
+
+# --- Storage permission (optional, non-fatal) ---
+printf '[STEP] Requesting shared storage access (optional)...\n'
+termux-setup-storage || warn "termux-setup-storage skipped/failed; not required for this tool."
+
+# --- Wake lock (optional, non-fatal) ---
+printf '[STEP] Acquiring Termux wake lock so long runs are not killed...\n'
+if termux-wake-lock; then
+    ok "Termux wake lock acquired — Android will not suspend this session."
+else
+    warn "termux-wake-lock unavailable; keep the screen on manually during long runs."
+fi
+
+# --- Make launchers executable ---
+chmod +x run.sh pincracker.py || warn "Could not chmod scripts; run 'python pincracker.py' directly."
+
+# --- Verify adb ---
+printf '[STEP] Verifying adb...\n'
+if adb version; then
+    ok "adb is ready."
+else
+    warn "adb version failed; check 'pkg install android-tools' and see the README."
+fi
+
+printf '\n=== Setup complete ===\n'
+echo "Run:  ./run.sh"
+echo "Check: ./run.sh --diagnose"
+echo "Test:  ./run.sh --dry-run"
