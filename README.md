@@ -284,7 +284,7 @@ Use this to stop a run that is not responding to Ctrl+C (from a second session).
 pkg install -y procps && pkill -f pincracker.py
 ```
 
-Use this to list the running process IDs first, then stop one by number.
+Use this to see which PinCracker processes are running, with their IDs.
 
 ```bash
 ps -ef | grep "[p]incracker.py"
@@ -641,7 +641,7 @@ finds the bridge and selects Mode C.
 ## Worked example
 
 A simulated run from `--dry-run`: no hardware, PIN `0007` (outside the short
-list, so the search reaches the full search). Your live session looks the same
+list, so the run continues into the full search phase). Your live session looks the same
 but with your device's details.
 
 ```bash
