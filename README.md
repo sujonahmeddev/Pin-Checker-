@@ -53,28 +53,29 @@ so you can stop and continue later.
 
 ## Quick Start
 
-Run this one line in Termux. It installs everything, verifies the install, and
-starts the tool:
+**1. Install** (one command, run once; it sets up everything and runs the self-test):
 
 ```bash
-pkg install -y git && git clone https://github.com/sujonahmeddev/Pin-Checker-.git \
-  && cd Pin-Checker- && bash install.sh && ./run.sh
+bash <(curl -s https://raw.githubusercontent.com/sujonahmeddev/Pin-Checker-/main/install.sh)
 ```
 
-You will see the verified line from the installer, then the first question:
+**2. Run** (one command; starts a fresh search):
+
+```bash
+~/Pin-Checker-/run.sh
+```
+
+Expected output after install:
 
 ```text
-✓ Installation verified — run ./run.sh
-PIN length: 4 / 6 / 8 (default 4):
+✓ Installation verified — run /data/data/com.termux/files/home/Pin-Checker-/run.sh
 ```
 
-### Step-by-step alternative
+Expected output when the tool starts:
 
-```bash
-pkg install -y git
-git clone https://github.com/sujonahmeddev/Pin-Checker-.git
-cd Pin-Checker-
-bash install.sh && ./run.sh
+```text
+Press ENTER to continue
+Enter your choice [1-5] (ENTER = current):
 ```
 
 ## Commands by Lifecycle
@@ -114,7 +115,7 @@ Use this to skip the length question, for a 4, 6 or 8 digit PIN.
 ./run.sh --length 6
 ```
 
-Use this to ignore the saved session and start from the beginning.
+Use this to archive the saved session and start from the beginning. Nothing is deleted; the old files go to `logs/archive/`.
 
 ```bash
 ./run.sh --fresh
@@ -269,13 +270,15 @@ Use this to pause: press Ctrl+C. Progress is saved and you can resume later.
 
 ```bash
 # Press Ctrl+C in the running terminal. Then resume with:
-./run.sh
+./run.sh --resume
 ```
 
-Use this to resume after a pause, crash, or unplug. No flag is needed.
+Use this to resume after a pause, crash, or unplug. The `--resume` flag keeps the
+saved session and logs. Without it, every start is a fresh search and the previous
+session is moved to `logs/archive/`.
 
 ```bash
-./run.sh
+./run.sh --resume
 ```
 
 Use this to stop a run that is not responding to Ctrl+C (from a second session).
@@ -502,7 +505,7 @@ Every way to leave the tool, with the exact key or command.
 
 **Closing Termux is safe.** The state file is written after every attempt.
 At most one attempt in flight is lost, and it is retried on the next run.
-To resume, open Termux, `cd Pin-Checker-`, and run `./run.sh`.
+To resume, run `~/Pin-Checker-/run.sh --resume`.
 
 **Why the wake lock matters.** If Termux closes while the wake lock is held,
 Android may keep the phone awake. Run `termux-wake-unlock` to release it.
@@ -717,7 +720,7 @@ Start with the command in the second column; the fix is in the third.
 | `unauthorized` device | `adb devices` | Accept "Allow USB debugging?" on the target, then re-run |
 | `adb: command not found` | `command -v adb` | Run `pkg install -y android-tools` |
 | `pip install` fails | `pkg upgrade -y` | Then retry `pip install -r requirements.txt` |
-| Process killed mid-run | `./run.sh` | Nothing is lost; the run resumes at the next untried PIN |
+| Process killed mid-run | `./run.sh --resume` | Nothing is lost; the run resumes at the next untried PIN |
 | Resume file corrupted | `ls state` | Bad file is renamed `session.corrupt...`; fresh start |
 | Screen stays off | `termux-wake-lock` | Keep the Termux phone awake; the wake lock holds the CPU |
 | Attempts too fast | `./run.sh --delay 2` | Slow down if the target locks out |
@@ -786,11 +789,12 @@ Welcome -> Mode -> Connection Wait -> Digit Select -> Confirm -> Live Run -> Res
 | Key | Action |
 |---|---|
 | ENTER | Accept the default and continue |
-| `b` | Go back one screen; choices you already made are kept |
+| `0` | Go back one screen; choices you already made are kept |
 | Ctrl+C | Save wizard progress to `state/wizard.json` and exit (code 130) |
 
-Run `./run.sh --resume` after a Ctrl+C to continue at the same screen. Run
-`./run.sh --no-resume` to ignore saved wizard progress and any saved search.
+Every menu uses numbers only: type the number shown and press ENTER. Any other
+key gets a friendly re-prompt. Run `./run.sh --resume` after a Ctrl+C to continue
+at the same screen. A plain `./run.sh` starts fresh and archives the old session.
 Using `--mode` or `--length` skips the wizard, so the run starts at once.
 The Connection Wait screen keeps polling for the cable and never falls back to
 manual mode on its own; an OTG hint appears after 30 seconds.
@@ -812,7 +816,7 @@ exist yet and is not used in any command above.
 | `--delay SECONDS` | 1.2 | Pause between attempts | `--delay 1.5` |
 | `--strategy {full,dictionary}` | full | Short list or full search | `--strategy dictionary` |
 | `--max-attempts N` | none | Stop after N attempts | `--max-attempts 500` |
-| `--fresh` | off | Ignore saved session | `--fresh` |
+| `--fresh` | off | Archive the saved session and start over (default) | `--fresh` |
 | `--wizard` | off | Ask length again | `--wizard` |
 | `--dry-run` | off | Simulate, no hardware | `--dry-run` |
 | `--dry-run-pin PIN` | built-in | PIN the simulation accepts | `--dry-run-pin 0007` |
@@ -831,7 +835,7 @@ exist yet and is not used in any command above.
 | `--bt-classic` | off | Classic Bluetooth HID (B) | `--bt-classic` |
 | `--version` | — | Print version, then exit | `--version` |
 | `--help` | — | Print all flags, then exit | `--help` |
-| `--resume` | off | Continue the wizard at its saved screen | `--resume` |
+| `--resume` | off | Keep the saved session; continue the wizard at its saved screen | `--resume` |
 | `--no-resume` | off | Ignore saved wizard progress and saved search | `--no-resume` |
 | `--stop` | planned | Stop a background session | not implemented |
 | `--log-path PATH` | logs/attempts.jsonl | Choose the attempt log file | `--log-path ./my.jsonl` |
@@ -862,7 +866,8 @@ bash install.sh                 # one-time setup, ends with self-test
 ./run.sh --self-test            # verify install (8 checks)
 
 # Run
-./run.sh                        # start or resume (auto-detect)
+./run.sh                        # start a fresh search (auto-detect)
+./run.sh --resume               # continue the saved session
 ./run.sh --dry-run              # practice with no hardware
 ./run.sh --diagnose             # show probes and chosen mode
 

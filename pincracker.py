@@ -395,8 +395,8 @@ class PlainUI:
         print(self.paint(f"--- {text} ".ljust(MAX_WIDTH, "-")[:MAX_WIDTH], "cyan"))
 
     def clear(self) -> None:
-        """Separate screens with blank lines (no escape codes, safe for logs)."""
-        print("\n")
+        """Clear the terminal so only the current screen is visible (ANSI)."""
+        print("\033[2J\033[H", end="", flush=True)
 
     def icon(self, name: str) -> str:
         """Return a title prefix; emoji are skipped to keep column widths exact."""
@@ -449,7 +449,7 @@ class PlainUI:
         """Print the final outcome and statistics for a run that did not succeed."""
         self.panel("RUN SUMMARY", [f"{k}: {v}" for k, v in rows],
                    "success" if found else "failure")
-        self.say("No match yet — re-run to auto-resume.", "failure")
+        self.say("No match yet — run ./run.sh --resume to keep searching.", "failure")
 
 
 BaseUI = PlainUI  # name used by type hints across the file
@@ -1478,7 +1478,7 @@ def run_search(ui: BaseUI, transport: Transport, session: Session,
                 ui.say(f"Transport error: {detail}", "warn")
                 if errors >= ADB_RETRIES:
                     session.save(state_path)
-                    ui.say("Too many consecutive errors. State saved — re-run to resume.",
+                    ui.say("Too many consecutive errors. State saved — run ./run.sh --resume.",
                            "failure")
                     return RunResult(False, None, run_attempts(), active_seconds(),
                                      session.phase, transport_errors)
@@ -1575,7 +1575,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-attempts", type=int, default=None,
                         help="Stop after this many attempts in this run.")
     parser.add_argument("--fresh", action="store_true",
-                        help="Ignore the saved session and ask for the PIN length again.")
+                        help="Archive the saved session (logs/archive/) and start over.")
     parser.add_argument("--wizard", action="store_true",
                         help="Ask the PIN length again even if a session exists.")
     parser.add_argument("--dry-run", action="store_true",
@@ -1606,23 +1606,6 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Verify the installation (8 checks) and exit.")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     return parser
-
-
-def ask_int(ui: BaseUI, prompt: str, default: int, choices: Iterable[int]) -> int:
-    """Ask for an integer with a guaranteed-safe default."""
-    valid = tuple(choices)
-    while True:
-        answer = ui.ask(prompt, str(default)).strip()
-        if not answer:
-            return default
-        try:
-            value = int(answer)
-        except ValueError:
-            ui.say("Please enter a number, or press ENTER for the default.", "warn")
-            continue
-        if value in valid:
-            return value
-        ui.say(f"Please choose one of: {', '.join(str(v) for v in valid)}", "warn")
 
 
 def select_transport(mode: str, ui: BaseUI, args: argparse.Namespace) -> Transport:
@@ -1772,7 +1755,7 @@ def finish_run(ui: BaseUI, transport: Transport, session: Session,
                             watcher, reconnect)
     except KeyboardInterrupt:
         ui.say(f"Interrupted — progress saved to {state_path}. "
-               "Just run ./run.sh again to resume.", "warn")
+               "Run ./run.sh --resume to continue.", "warn")
         return 130
 
     if not result.found:
@@ -1812,8 +1795,8 @@ BACK_TARGETS: dict[str, str] = {
     "welcome": "welcome", "mode": "welcome", "wait": "mode", "digits": "wait",
     "confirm": "digits", "run": "confirm", "result": "result",
 }
-BACK_WORDS: tuple[str, ...] = ("b", "back")
-FOOTER = "Ctrl+C to quit · b to go back"
+BACK_KEY = "0"   # number 0 goes back on every wizard menu
+FOOTER = "0 = back | Ctrl+C = save and quit"
 CONNECT_HINT_AFTER = 30.0     # seconds before the "check your OTG cable" hint appears
 WAIT_TICK = 0.25              # animation frame interval on the connection screen
 WIZARD_FILE = "wizard.json"   # saved next to the state file
@@ -1840,7 +1823,7 @@ WHAT_IT_DOES: tuple[str, ...] = (
 
 
 class BackRequested(Exception):
-    """Raised by an input helper when the user types ``b`` or ``back``."""
+    """Raised by an input helper when the user presses 0 (back)."""
 
 
 @dataclass
@@ -1876,21 +1859,26 @@ def parse_mode_choice(raw: str) -> Optional[str]:
 
 
 def parse_length_choice(raw: str) -> Optional[int]:
-    """Return 4, 6 or 8 for valid input; None for anything else."""
+    """Map menu number 1, 2 or 3 to 4, 6 or 8 digits; None for anything else."""
     text = raw.strip()
-    if text.isdigit() and int(text) in LENGTHS:
-        return int(text)
+    if text.isdigit() and 1 <= int(text) <= len(LENGTHS):
+        return LENGTHS[int(text) - 1]
     return None
 
 
-def parse_yes_no(raw: str) -> Optional[bool]:
-    """Return True for y/yes, False for n/no; None for anything else."""
-    text = raw.strip().lower()
-    if text in ("y", "yes"):
+def parse_confirm_choice(raw: str) -> Optional[bool]:
+    """Map menu number 1 (yes) or 2 (no); None for anything else."""
+    text = raw.strip()
+    if text == "1":
         return True
-    if text in ("n", "no"):
+    if text == "2":
         return False
     return None
+
+
+def length_menu_default(length: int) -> str:
+    """Return the menu number (as text) for a PIN length."""
+    return str(LENGTHS.index(length) + 1) if length in LENGTHS else "1"
 
 
 def menu_default(mode: str) -> str:
@@ -1959,7 +1947,7 @@ class Wizard:
             state_path: Session state file; wizard progress is saved beside it.
             log_path: Attempt log file passed to the search.
             interactive: False to run without any prompts.
-            choices: Starting values; shown as defaults and kept on "b".
+            choices: Starting values; shown as defaults and kept when going back.
             start: Screen to begin on.
             reader: Function that shows a prompt and returns the typed text.
             connector: Function that returns a ready Choice for a mode.
@@ -1995,22 +1983,22 @@ class Wizard:
         return self.reader(prompt).strip().lower()
 
     def press_enter(self, prompt: str, allow_back: bool = True) -> None:
-        """Wait for ENTER; ``b`` goes back when allowed, anything else re-prompts."""
+        """Wait for ENTER; ``0`` goes back when allowed, anything else re-prompts."""
         while True:
             raw = self._prompt(f"{prompt}: ")
-            if raw in BACK_WORDS and allow_back:
+            if raw == BACK_KEY and allow_back:
                 raise BackRequested()
             if raw == "":
                 return
-            hint = ", b to go back" if allow_back else ""
+            hint = ", 0 to go back" if allow_back else ""
             self.ui.say(f"Press ENTER to continue{hint}.", "warn")
 
     def ask_valid(self, prompt: str, default: str, parse: Callable[[str], Any],
                   hint: str) -> Any:
-        """Ask until the answer parses; ENTER takes ``default``; ``b`` goes back."""
+        """Ask until the answer parses; ENTER takes ``default``; ``0`` goes back."""
         while True:
             raw = self._prompt(prompt)
-            if raw in BACK_WORDS:
+            if raw == BACK_KEY:
                 raise BackRequested()
             value = parse(raw or default)
             if value is not None:
@@ -2068,7 +2056,7 @@ class Wizard:
                 self.ui.say(f"Not ready: {error}.", "warn")
                 last_error = error
             if self.interactive:
-                self.press_enter("Press ENTER to retry (b to go back)")
+                self.press_enter("Press ENTER to retry (0 to go back)")
             else:
                 time.sleep(self.watcher.interval)
         self.transport = choice.transport
@@ -2089,14 +2077,14 @@ class Wizard:
         """Screen 4: choose the PIN length, with the search-space size for each."""
         if not self.interactive:
             return "confirm"
-        rows = [[str(n), f"{10 ** n:,}", format_duration(10 ** n * self.delay())]
-                for n in LENGTHS]
+        rows = [[f"[{i}] {n}", f"{10 ** n:,}", format_duration(10 ** n * self.delay())]
+                for i, n in enumerate(LENGTHS, 1)]
         self.ui.table(f"{self.ui.icon('config')}PIN LENGTH",
                       ["DIGITS", "COMBINATIONS", "FULL SEARCH"], rows)
         current = self.choices.length
         self.choices.length = self.ask_valid(
-            f"PIN length [4/6/8] (default {current}): ", str(current),
-            parse_length_choice, "Type 4, 6 or 8.")
+            f"Choose [1-3] (ENTER = {current} digits): ", length_menu_default(current),
+            parse_length_choice, "Type 1, 2 or 3.")
         return "confirm"
 
     def screen_confirm(self) -> Optional[str]:
@@ -2113,8 +2101,10 @@ class Wizard:
             f"Est. runtime:      {format_duration(estimate)} "
             f"at {self.delay():.1f} s/attempt",
         ], "info")
-        start = self.ask_valid("Start the search? [Y/n]: ", "y", parse_yes_no,
-                               "Type y to start or n to change the mode.")
+        self.ui.say("[1] Yes, start the search", "info")
+        self.ui.say("[2] No, change the mode", "info")
+        start = self.ask_valid("Choose [1-2]: ", "1", parse_confirm_choice,
+                               "Type 1 to start or 2 to change the mode.")
         return "run" if start else "mode"
 
     def screen_run(self) -> Optional[str]:
@@ -2229,8 +2219,7 @@ class Wizard:
             self.save_progress(self.screen or "confirm")
             self.ui.panel("PROGRESS SAVED", [
                 "Stopped on the screen you were on. Nothing is lost.",
-                "Run ./run.sh to continue from that screen.",
-                "Run ./run.sh --resume to skip the wizard.",
+                "Run ./run.sh --resume to continue from this screen.",
             ], "warn")
             return 130
         finally:
@@ -2289,9 +2278,31 @@ def run_search_stage(wiz: Wizard) -> int:
                       active_watcher, reconnect if active_watcher else None)
 
 
+def archive_previous_session(args: argparse.Namespace, ui: BaseUI) -> None:
+    """Fresh start: move the old session, wizard progress and logs to logs/archive/.
+
+    Nothing is deleted, so earlier results stay recoverable. Prints one line
+    only when something was archived.
+    """
+    logs_dir = Path(args.log_file).parent
+    state_file = Path(args.state_file)
+    candidates = [state_file, wizard_file(state_file), *sorted(logs_dir.glob("*.jsonl"))]
+    found = [path for path in candidates if path.is_file()]
+    if not found:
+        return
+    target = logs_dir / "archive" / datetime.now().strftime("%Y%m%d-%H%M%S")
+    target.mkdir(parents=True, exist_ok=True)
+    for path in found:
+        shutil.move(str(path), str(target / path.name))
+    ui.say("🧹 Previous session cleared (archived).", "info")
+
+
 def run_live(args: argparse.Namespace, ui: BaseUI) -> int:
     """Real hardware run: the guided wizard, or straight to the search when flags are given."""
-    existing = None if (args.fresh or args.no_resume) else Session.load(args.state_file)
+    resuming = args.resume and not (args.fresh or args.no_resume)
+    if not resuming:
+        archive_previous_session(args, ui)
+    existing = Session.load(args.state_file) if resuming else None
     if existing is not None and existing.phase == "done" and existing.found_pin:
         ui.panel("ALREADY SOLVED", [
             f"Saved session already found PIN: {existing.found_pin}",
@@ -2303,7 +2314,7 @@ def run_live(args: argparse.Namespace, ui: BaseUI) -> int:
     interactive = not (args.mode_explicit or args.length is not None)
     choices = WizardChoices(mode=args.mode, length=args.length or DEFAULT_LENGTH)
     start_screen = "welcome"
-    if interactive and args.resume and not args.no_resume:
+    if interactive and resuming:
         saved = load_wizard_progress(args.state_file)
         if saved is not None:
             start_screen, choices = saved
@@ -2499,7 +2510,7 @@ def _check_deps() -> CheckResult:
 
 
 def _check_wizard() -> CheckResult:
-    """Every wizard screen renders, input is validated, and "b" keeps the choices."""
+    """Every wizard screen renders, input is validated, and 0 keeps the choices."""
     name = "Wizard screens, input, back-navigation"
     tmp = Path(tempfile.mkdtemp(prefix="pincracker-wizard-"))
     problems: list[str] = []
@@ -2538,13 +2549,13 @@ def _check_wizard() -> CheckResult:
             check.run()
             if check.choices.mode != "manual":
                 problems.append("mode menu did not accept 5 after invalid 9")
-            if parse_length_choice("5") is not None or parse_length_choice("6") != 6:
+            if parse_length_choice("4") is not None or parse_length_choice("2") != 6:
                 problems.append("length parser accepts the wrong values")
-            if parse_yes_no("maybe") is not None or parse_mode_choice("0") is not None:
+            if parse_confirm_choice("maybe") is not None or parse_mode_choice("0") is not None:
                 problems.append("yes/no or mode parser accepts invalid input")
-            # 3. back-navigation: "b" on digits goes to wait, and choices survive.
+            # 3. back-navigation: 0 on digits goes to wait, and choices survive.
             held = WizardChoices(mode="manual", length=8)
-            back = make("digits", ["b"], held)
+            back = make("digits", ["0"], held)
             back.run()
             if back.visited[:2] != ["digits", "wait"]:
                 problems.append("b on digits did not return to connection wait")
@@ -2561,7 +2572,7 @@ def _check_wizard() -> CheckResult:
     if problems:
         return CheckResult(name, "FAIL", "; ".join(problems),
                            "python pincracker.py (run the wizard once to see the error)")
-    return CheckResult(name, "PASS", "7 screens render, input is checked, b keeps choices")
+    return CheckResult(name, "PASS", "7 screens render, input is checked, 0 keeps choices")
 
 
 SELF_TESTS: tuple[tuple[str, Callable[[], CheckResult]], ...] = (
@@ -2638,7 +2649,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             return run_dry(args, ui)
         return run_live(args, ui)
     except KeyboardInterrupt:  # Ctrl+C during cable wait, probes, or prompts
-        ui.say("Interrupted — nothing lost. Run ./run.sh again to resume.", "warn")
+        ui.say("Interrupted — nothing lost. Run ./run.sh --resume to continue.", "warn")
         return 130
     finally:
         if not args.dry_run:
