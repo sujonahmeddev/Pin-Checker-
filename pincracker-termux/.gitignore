@@ -1,22 +1,13 @@
-# Python bytecode / caches
 __pycache__/
 *.py[cod]
-*$py.class
 .pytest_cache/
-.mypy_cache/
 .ruff_cache/
-
-# Virtual environments
+.mypy_cache/
 .venv/
 venv/
-env/
-
-# Runtime artifacts (contain tested PINs — never commit these)
-*.log
+*.jsonl
+*.csv
 *.state.json
-pincracker.state.json
-
-# Editor / OS files
-.vscode/
-.idea/
+*.corrupt.*
+*.log
 .DS_Store

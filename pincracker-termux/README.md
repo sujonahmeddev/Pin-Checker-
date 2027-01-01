@@ -1,287 +1,434 @@
-# PinCracker-Termux
+# PinCracker-Termux v2
 
-A resumable, two-phase numeric PIN recovery utility built for **Termux on Android**.
-It runs on your primary phone and drives a **second Android phone you own** over a
-USB OTG cable using ADB (Android Debug Bridge).
+A **four-mode, fully offline, resumable** numeric PIN recovery tool built for
+**Termux on Android**. It recovers the lock-screen PIN of your **own secondary
+phone**, whether or not USB Debugging is enabled on that phone.
 
-> **Important:** This is a personal-use utility for recovering access to your own
-> device. Only use it on hardware you own or have explicit, written permission to
-> test. Android enforces rate limiting and may wipe data after too many failed
-> unlock attempts; use at your own risk and back up important data first.
-
----
-
-## Table of contents
-
-- [What it does](#what-it-does)
-- [Prerequisites](#prerequisites)
-- [Installation](#installation)
-- [Setting up the target phone (OTG + USB debugging)](#setting-up-the-target-phone-otg--usb-debugging)
-- [Quick start](#quick-start)
-- [Command-line options](#command-line-options)
-- [How the two-phase strategy works](#how-the-two-phase-strategy-works)
-- [Resume, logs, and progress](#resume-logs-and-progress)
-- [Dry run and tests](#dry-run-and-tests)
-- [Expected runtime estimates](#expected-runtime-estimates)
-- [Troubleshooting](#troubleshooting)
-- [Project structure](#project-structure)
-- [Getting started on GitHub](#getting-started-on-github)
+> **Authorization & safety:** Use only on devices you own or have explicit
+> written permission to test. Android enforces progressive rate limiting and
+> may wipe data after repeated failures. Back up everything important first.
 
 ---
 
-## What it does
+## Contents
 
-For every candidate PIN, PinCracker-Termux:
+1. [Overview and mode decision tree](#overview-and-mode-decision-tree)
+2. [Architecture rationale](#architecture-rationale)
+3. [Hardware shopping list](#hardware-shopping-list)
+4. [Installation](#installation)
+5. [Per-mode setup walkthroughs](#per-mode-setup-walkthroughs)
+6. [Flashing the Pico (Mode C)](#flashing-the-pico-mode-c)
+7. [Usage examples](#usage-examples)
+8. [Persistence, logging, and rate limiting](#persistence-logging-and-rate-limiting)
+9. [Troubleshooting](#troubleshooting)
+10. [Runtime estimates](#runtime-estimates)
+11. [Limitations and honest caveats](#limitations-and-honest-caveats)
+12. [Verification checklist](#verification-checklist)
+13. [Getting started on GitHub](#getting-started-on-github)
 
-1. Wakes the target screen (and swipes up to reveal the PIN pad if needed).
-2. Clears any existing input with repeated `KEYCODE_DEL` events.
-3. Types the candidate digits with `input text`.
-4. Submits with `KEYCODE_ENTER` (or `KEYCODE_DPAD_CENTER`).
-5. Inspects `dumpsys window` / `dumpsys activity activities` / `dumpsys keyguard`
-   to decide whether the lock screen was dismissed.
-6. Writes a timestamped `SUCCESS` or `FAIL` line to the log and atomically saves
-   a resume checkpoint.
+---
 
-The interface is built with `rich`: a colored banner, configuration table, live
-progress bar, live statistics panel (attempts, phase, current PIN, ETA, last
-focus), and a final summary table.
+## Overview and mode decision tree
 
-## Prerequisites
+`cli.py --mode auto` probes three hardware channels on startup, prints a
+color-coded **Mode Detection Report**, and picks the best available one:
 
-| Requirement | Notes |
-| --- | --- |
-| **Termux** (primary phone) | Install from [F-Droid](https://f-droid.org/packages/com.termux/) or the official GitHub releases. The Play Store build is outdated. |
-| **Python 3.9+** | `pkg install python` |
-| **ADB (`android-tools`)** | `pkg install android-tools` provides the `adb` binary in Termux. |
-| **USB OTG cable / adapter** | Connects the target phone (USB-C or micro-USB) to the primary phone. Some phones need OTG enabled in Settings. |
-| **USB Debugging on target** | Enabled in Developer options; the target must authorize the primary phone's ADB key. |
-| **Rich** | `pip install -r requirements.txt` |
+```
+                         python cli.py --mode auto
+                                    |
+                        [ runtime mode detection ]
+                                    |
+        +---------------------------+---------------------------+
+        |                           |                           |
+   adb devices +             serial PING/PONG             BLE HID scan
+   get-state == device       on USB-TTL bridge         (HID service 0x1812)
+        |                           |                           |
+     [YES]                       [YES]                       [YES]
+        |                           |                           |
+  Mode A: ADB               Mode C: USB HID            Mode B: BT HID
+  Full automation           Keyboard bridge            Keyboard reports
+  auto unlock detect        zero target config         pair from lock screen
+  (priority 100)            operator confirms          operator confirms
+        |                           |                           |
+     [NO]                       [NO]                        [NO]
+        |                           |                           |
+        +------------+--------------+---------------------------+
+                     |
+                     v
+        Mode D: Manual-Assisted (priority 10, ALWAYS available)
+        Prioritized candidate list + hit/miss tracking, no hardware
+```
+
+Why this order? ADB is preferred because it is the only mode that can *read*
+the lock-screen state directly. If USB Debugging is OFF — the hard case, since
+turning it on normally requires unlocking the phone — Mode C is preferred
+because it is debugging-independent and reliable. Bluetooth is convenient but
+fragile (pairing and HID host support vary by OEM). Mode D never fails.
+
+## Architecture rationale
+
+The engine is deliberately independent of every hardware protocol:
+
+```
+cli.py  ──►  engine/detector.py ──►  transports/  (ADB | BT HID | Serial HID | Manual | DryRun)
+   │                                      ▲
+   ├──►  engine/candidates.py             │ send_pin(pin) only
+   ├──►  engine/state.py                  │
+   └──►  engine/search.py ────────────────┘
+                │
+                └──►  ui/  (rich portrait-safe rendering)
+```
+
+`transports/base.py` defines `Transport`, an ABC with three methods:
+`probe() -> ProbeResult`, `prepare()`, and `send_pin(pin) -> AttemptResult`,
+plus a `can_detect_success` flag. `SearchEngine` never imports `adb`,
+`serial`, or `bleak`; it only calls `send_pin`. **Adding a fifth mode (for
+example NFC or IR) means adding one file in `transports/` and registering it
+in `engine/detector.py` — the search loop, checkpoint format, log schema, and
+UI remain untouched.** Unit tests inject a `FakeTransport` to verify the whole
+engine without hardware.
+
+### Mode trade-off table
+
+| Mode | USB Debugging on target? | Target-side setup | Success detection | Speed | Reliability |
+| --- | --- | --- | --- | --- | --- |
+| **A · ADB** | Required (ON) | Authorize RSA prompt once | Automatic (`dumpsys window`) | ~1.5–2 s/try | High |
+| **B · Bluetooth HID** | Not needed | Pair BLE/Classic HID bridge from lock screen | Operator confirms (or ADB if available) | ~1–3 s/try + confirm | Medium-low |
+| **C · USB HID Bridge** | **Not needed** | **Zero** — target sees a USB keyboard | Operator confirms | ~0.4–1 s/try + confirm | High |
+| **D · Manual-Assisted** | Not needed | None | Operator marks hit/miss | Human-paced | Always works |
+
+## Hardware shopping list
+
+Approximate prices (USD / BDT, using ≈ 120 BDT per USD; street prices vary):
+
+| Item | Purpose | Approx. USD | Approx. BDT |
+| --- | --- | --- | --- |
+| Raspberry Pi Pico (or Pico H) | Mode C HID MCU | $4–5 | 480–600 |
+| Pico W (alternative for Mode B BLE HID) | Mode B/C MCU with WiFi/BLE | $6–8 | 720–960 |
+| Arduino Pro Micro (ATmega32U4, alternative) | Mode C HID MCU | $4–6 | 480–720 |
+| USB-TTL serial adapter (CH340 / CP2102 / PL2303, 3.3 V) | Termux ↔ Pico UART link | $2–4 | 240–480 |
+| USB OTG adapter (USB-C or micro-USB → USB-A) | Termux acts as USB host | $1–2 | 120–240 |
+| Short USB data cable (target phone ↔ Pico) | HID keyboard connection | $2–3 | 240–360 |
+| 3 female-to-female jumper wires | UART TX/RX/GND | $1 | 120 |
+| Optional: HC-05 / HM-10 module | Wireless UART variant | $3–5 | 360–600 |
+
+**Minimum Mode C kit:** Pico + USB-TTL adapter + OTG adapter + cable +
+jumpers ≈ **$10–14 / 1,200–1,700 BDT**.
 
 ## Installation
 
-On the **primary phone in Termux**:
+On the **primary phone in Termux** (install Termux from F-Droid or GitHub
+releases, not the outdated Play Store build):
 
 ```bash
 pkg update && pkg upgrade
 pkg install python android-tools git
-pip install -r requirements.txt
-```
-
-Verify ADB works:
-
-```bash
-adb version
-```
-
-If `pip` complains about externally managed packages, create a virtual
-environment:
-
-```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-## Setting up the target phone (OTG + USB debugging)
+`requirements.txt` pins pure-Python packages that install on Android/aarch64:
 
-1. On the **target** phone, open **Settings → About phone** and tap **Build number**
-   7 times until "You are now a developer" appears.
-2. Go to **Settings → Developer options** and enable **USB debugging**.
-   (If offered, also enable **USB debugging (Security settings)** only if you
-   understand its implications; standard USB debugging is sufficient.)
-3. Set the screen lock to a **numeric PIN** of 4, 6, or 8 digits (patterns,
-   passwords, and biometrics are not tested by this tool).
-4. Connect the two phones with the **OTG cable**: target phone → OTG adapter →
-   primary phone. If the target prompts for USB mode, choose **File transfer /
-   MTP** or **Charge only** (debugging works in either mode on most devices).
-5. On the primary phone, run `adb devices`. The target should appear with state
-   `device`. On the target phone, accept the **"Allow USB debugging?"** dialog
-   (tick "Always allow from this computer" to avoid re-prompting).
-6. Keep the target phone awake enough for the first connection, and disable
-   automatic screen lock timeouts if the screen turns off between attempts
-   (the tool re-wakes it automatically, but a very short timeout slows things
-   down).
+- `rich==13.9.4` — portrait-safe terminal UI
+- `pyserial==3.5` — Mode C serial bridge
+- `pytest==8.3.5` — unit tests
 
-Example:
+Mode B is opt-in (`bleak` needs a BlueZ D-Bus stack that may not build on
+Termux aarch64):
 
 ```bash
-$ adb devices
-List of devices attached
-R58M1234567    device
+pip install -r requirements-bluetooth.txt
 ```
 
-If the state is `unauthorized`, re-check the dialog on the target phone. If the
-state is `offline`, unplug and reconnect the OTG cable.
-
-## Quick start
-
-From inside the `pincracker-termux` directory:
+Verify the installation offline:
 
 ```bash
-# Most common 4-digit PINs first, then all 10,000 combinations
-python pincracker.py
-
-# 6-digit PIN with a slower cadence for a laggy device
-python pincracker.py --length 6 --delay 1.5
-
-# 8-digit PIN, resuming an interrupted run
-python pincracker.py --length 8 --resume
-
-# Preview the UI and logic without touching any device
-python pincracker.py --dry-run --dry-run-pin 1234 --delay 0
+python -m pytest -q
+python cli.py --detect-only
+python cli.py --dry-run --dry-run-pin 2580 --delay 0
 ```
 
-Press **Ctrl+C** at any time; the current checkpoint is saved and you can
-resume with `--resume`.
+## Per-mode setup walkthroughs
 
-## Command-line options
+### Mode A — ADB (USB Debugging ON)
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `-l, --length {4,6,8}` | `4` | Number of digits in the target PIN. |
-| `-d, --delay SECONDS` | `1.2` | Pause between attempts (raise to `1.5–2.0` if the target UI lags). |
-| `--dictionary, --dict-path PATH` | `data/common_pins.json` | Phase A JSON dictionary (mapping of length → PIN list, or a flat list). |
-| `-r, --resume` | off | Continue from the last tested index in the state file. |
-| `--log-path, --log PATH` | `pincracker.log` | Timestamped attempt log. |
-| `--state-path PATH` | `<log stem>.state.json` | Resume checkpoint file. |
-| `-s, --serial SERIAL` | auto | ADB serial when more than one device is attached. |
-| `--adb-path PATH` | `adb` | Path to the `adb` executable. |
-| `--submit-key {enter,dpad_center}` | `enter` | Keyevent used to submit the PIN. |
-| `--no-swipe` | off | Skip the "swipe up to unlock" gesture after waking. |
-| `--max-attempts N` | unlimited | Stop after N attempts in this run (handy for testing). |
-| `--dry-run` | off | Simulate all attempts; no ADB commands are executed. |
-| `--dry-run-pin PIN` | none | PIN that succeeds in `--dry-run` mode. |
-| `-y, --yes` | off | Skip the interactive "Begin search?" confirmation. |
-| `--version` | — | Print version and exit. |
-
-## How the two-phase strategy works
-
-- **Phase A — curated dictionary (fast wins).** Loads `data/common_pins.json`,
-  keeps entries matching the chosen length, removes duplicates, and tries them
-  in order. The shipped lists include all classic patterns (`1234`, `0000`,
-  `2580`, `123456`, `12345678`, …), repeated digits, years, keypad walks, and
-  common date formats. You can edit the JSON to add guesses about your own PIN
-  (birthdays, anniversaries, etc.) before running.
-- **Phase B — exhaustive brute force (guaranteed coverage).** Lazily walks
-  every zero-padded combination from `000…0` to `999…9` using
-  `itertools.product`, starting at the exact saved index on resume. Nothing is
-  materialized in memory, so even 100 million candidates use a constant amount
-  of RAM.
-
-Each attempt takes roughly `--delay` + 0.3–0.8 s of ADB/dumpsys overhead.
-Transient ADB errors (device offline, transport reset, timeouts) are retried
-with exponential backoff, and the device is re-detected automatically; after
-5 consecutive failed cycles the run stops cleanly and saves progress.
-
-## Resume, logs, and progress
-
-- **Log (`pincracker.log`)** — one line per attempt:
-  ```
-  # timestamp | result | phase | index | pin | detail
-  2027-01-01T06:12:33+0000 | FAIL | dictionary | 0 | 1234 | keyguard still showing
-  2027-01-01T06:12:35+0000 | SUCCESS | dictionary | 7 | 2580 | keyguard not showing
-  ```
-- **State (`pincracker.state.json`)** — written atomically after every attempt:
-  phase, dictionary index, brute-force index, total attempts, elapsed seconds,
-  smoothed latency, and found PIN. Running with `--resume` restores the exact
-  position. Running without `--resume` deletes the old checkpoint and starts
-  over (the log is appended to).
-- **Progress / ETA** — the live bar covers both phases; ETA is computed from an
-  exponentially smoothed per-attempt latency and the exact number of remaining
-  candidates. For large lengths it is displayed in days or years.
-
-> **Privacy:** the log and state files contain every tested PIN, including the
-> successful one. Delete them when you are done:
-> `rm -f pincracker.log pincracker.state.json`
-
-## Dry run and tests
-
-Validate the installation on your computer or phone without an OTG device:
+1. Target phone: **Settings → About phone → tap Build number 7 times**.
+2. **Developer options → USB debugging → ON**.
+3. Connect target → OTG adapter → primary phone; accept **"Allow USB
+   debugging?"** on the target.
+4. Check `adb devices` — state must be `device` (not `unauthorized`/`offline`).
+5. Run:
 
 ```bash
-python pincracker.py --dry-run --dry-run-pin 2580 --delay 0
-python pincracker.py --dry-run --length 6 --max-attempts 10 --delay 0
-python -m unittest discover -s tests -v
+python cli.py --mode adb --length 4 --delay 1.2
 ```
 
-## Expected runtime estimates
+An *authorized but locked* device is expected and handled explicitly: `probe()`
+runs `adb devices` + `adb shell get-state` and reports
+`"authorized, lock screen active"`. Each attempt calls `wake()` (only when the
+display is asleep), optional `input swipe`, 16× `KEYCODE_DEL`,
+`input text <pin>`, `input keyevent 66`, then `dumpsys window` /
+`dumpsys activity activities` / `dumpsys keyguard`.
 
-Assuming `--delay 1.2` plus ~0.5 s of ADB overhead ≈ **1.7 s per attempt**
-(24/7 continuous operation, no lockouts):
+### Mode B — Bluetooth HID (USB Debugging OFF)
 
-| PIN length | Phase A | Phase B combinations | Worst-case total time |
-| --- | --- | --- | --- |
-| 4 digits | 118 common PINs | 10,000 | **~4.7 hours** |
-| 6 digits | 88 common PINs | 1,000,000 | **~20 days** |
-| 8 digits | 52 common PINs | 100,000,000 | **~5.4 years** |
+The target must pair with a **Bluetooth HID keyboard bridge** from its lock
+screen (Quick Settings → Bluetooth often remains reachable before unlock on
+many Android builds; some OEMs disable this — see caveats). Either:
 
-Formula: `total_seconds ≈ (10^length + dictionary_size) × (delay + 0.5)`.
-Phase A takes only a few minutes and covers a large share of real-world PINs.
-Because 6- and 8-digit exhaustive searches are impractical on battery power,
-start with Phase A and targeted custom dictionary entries before committing to
-Phase B. Note also that Android enforces progressive lockout after repeated
-wrong PINs (e.g. 30 s, 1 min, 5 min, or factory reset), so real runs can be
-slower than the estimates — increase `--delay` accordingly or add longer
-pauses if your device throttles attempts.
+- a Pico W / nRF52 flashed with a BLE HID keyboard service that Termux can
+  write boot-mode HID reports to, or
+- a Classic Bluetooth HID keyboard bridge reachable over L2CAP PSM 18.
+
+```bash
+pip install -r requirements-bluetooth.txt
+python cli.py --mode bluetooth --ble-address AA:BB:CC:DD:EE:FF --confirm-every 1
+python cli.py --mode bluetooth --bt-classic --ble-address AA:BB:CC:DD:EE:FF
+```
+
+`transports/bluetooth.py` builds 8-byte USB HID boot keyboard reports
+(`HID_KEYCODES` 0x1E–0x27 for digits, 0x28 ENTER, 0x2A BACKSPACE), writes
+them to the HID Report characteristic `0x2A4D`, and switches to boot protocol
+mode `0x2A4E` when available. If no HID bridge is discovered, `probe()`
+returns `OFFLINE` and the detector falls back to Mode C or D.
+
+### Mode C — USB HID Bridge (recommended, USB Debugging OFF)
+
+**Topology:**
+
+```
+ Termux phone  --USB OTG-->  USB-TTL adapter  <--UART-->  Pico / Pro Micro  --USB-->  Target phone
+   (pyserial)                 TX/RX/GND                    USB HID keyboard    (no settings)
+```
+
+Wiring (Pico):
+
+| USB-TTL adapter | Pico |
+| --- | --- |
+| TX | GP1 (UART0 RX) |
+| RX | GP0 (UART0 TX) |
+| GND | GND |
+| VCC | **leave disconnected** (power the Pico from the target's USB port) |
+
+The target phone sees a standard USB HID keyboard and needs **zero
+configuration**: no USB Debugging, no app, no pairing, no RSA dialog. Termux
+talks to the microcontroller's UART over `pyserial` at 115200 baud using
+`PING`, `CLEAR`, `TYPE:<pin>`, `WAKE`, `VER`.
+
+```bash
+# Auto-detect the USB serial bridge
+python cli.py --mode hid-serial --length 4
+
+# Explicit port and confirmation cadence
+python cli.py --mode hid-serial --serial-port /dev/ttyUSB0 --baud 115200 \
+    --length 6 --confirm-every 3
+```
+
+Test the bridge manually before a full run:
+
+```bash
+python -c "import serial; s=serial.Serial('/dev/ttyUSB0',115200,timeout=2); \
+s.write(b'PING\n'); print(s.readline()); s.close()"
+# expected: b'PONG\r\n'
+```
+
+### Mode D — Manual-Assisted (no hardware at all)
+
+```bash
+python cli.py --mode manual --length 6 --hint 1998 --hint 7
+```
+
+The tool prints each prioritized candidate; type `y` for hit, Enter/`n` for
+miss, `q` to quit (state is saved). It is the only mode that works with zero
+hardware and still benefits from Phase C weighting and checkpointing.
+
+## Flashing the Pico (Mode C)
+
+1. Download CircuitPython UF2 for Raspberry Pi Pico from
+   `https://circuitpython.org/board/raspberry_pi_pico/`.
+2. Hold **BOOTSEL** while plugging the Pico into a computer; it mounts as
+   `RPI-RP2`. Copy the `.uf2` file onto it.
+3. Download the **Adafruit CircuitPython Bundle** matching your CircuitPython
+   major version and copy the `adafruit_hid/` folder into `lib/` on the
+   `CIRCUITPY` drive.
+4. Copy `firmware/pico_hid.py` to `CIRCUITPY/code.py`. The Pico reboots and
+   starts answering `PING` on UART0.
+5. For an Arduino Pro Micro instead, open `firmware/promicro_hid.ino` in the
+   Arduino IDE, select **SparkFun Pro Micro (5V, 16 MHz)**, and click Upload.
+
+## Usage examples
+
+```bash
+# Diagnostics only — no attempts
+python cli.py --detect-only
+
+# 4-digit default, automatic mode detection, 1.2 s delay
+python cli.py
+
+# 6-digit with personal Phase C hints (highest probability first)
+python cli.py --length 6 --hint 1998 --hint 1990-05-19 --hint 7
+
+# Hints from a JSON file: {"hints": ["1998", "2580", "7"]}
+python cli.py --length 8 --hints-file hints.json --phase-c-limit 2000
+
+# Custom dictionary and JSONL + CSV logs
+python cli.py --dictionary data/common_pins.json --log-path run.jsonl \
+    --csv-log run.csv --state-path run.state.json
+
+# Force a specific mode / serial port / ADB submit key
+python cli.py --mode hid-serial --serial-port /dev/ttyUSB0 --confirm-every 5
+python cli.py --mode adb --adb-serial R58M1234567 --submit-key dpad_center --no-swipe
+
+# Rate limiting & lockout behaviour
+python cli.py --delay 2.0 --lockout-model wait
+python cli.py --delay 1.0 --lockout-model none
+
+# Resume / fresh start / bounded test run
+python cli.py --resume
+python cli.py --fresh
+python cli.py --max-attempts 25
+
+# Full offline simulation (no hardware required)
+python cli.py --dry-run --dry-run-pin 2580 --delay 0
+python cli.py --dry-run --length 8 --dry-run-pin 19981998 --max-attempts 500 --delay 0
+```
+
+All flags: `--length`, `--delay`, `--dictionary`, `--hint`, `--hints-file`,
+`--phase-c-limit`, `--max-attempts`, `--lockout-model`, `--mode`,
+`--detect-only`, `--resume`, `--fresh`, `--log-path`, `--csv-log`,
+`--state-path`, `--adb-path`, `--adb-serial`, `--submit-key`, `--no-swipe`,
+`--ble-address`, `--bt-classic`, `--serial-port`, `--baud`, `--confirm-every`,
+`--dry-run`, `--dry-run-pin`, `-y/--yes`, `--version`.
+
+## Persistence, logging, and rate limiting
+
+- **Phases:** Phase C (weighted hints, optional) → Phase A (dictionary) →
+  Phase B (exhaustive). Ordering puts the highest-probability candidates first
+  while still guaranteeing full exhaustive coverage at the end.
+- **Checkpoint (`pincracker.state.json`):** written atomically (`.tmp` +
+  `os.replace`) after **every** attempt. Stores `version`, `mode`, `length`,
+  `plan_fingerprint`, `phase`, `phase_index`, `total_attempts`,
+  `consecutive_failures`, `ema_latency`, `found_pin`, and a bounded 1,000-entry
+  history. Resume is automatic when a valid checkpoint matches the mode,
+  length, and candidate-plan fingerprint; `--fresh` discards it. A corrupt
+  file is quarantined as `*.corrupt.<timestamp>` rather than crashing.
+- **Logs:** `pincracker.jsonl` (and optional `--csv-log`) record
+  `timestamp, mode, phase, phase_index, candidate, outcome, detail,
+  latency_ms` per attempt, flushed immediately. **These files contain the
+  PIN — delete them when finished.**
+- **Rate limiting:** base `--delay` plus an adaptive backoff of 0.15 s per
+  consecutive failure (capped at 5 s). `--lockout-model warn` (default)
+  estimates Android's progressive lockout (30 s after 5 failures, 60 s after
+  10, 300 s after 15, 900 s after 20, 1800 s after 30) and shows a warning;
+  `wait` actually sleeps those cooldowns; `none` disables the model.
 
 ## Troubleshooting
 
-| Problem | Fix |
-| --- | --- |
-| `adb` not found | `pkg install android-tools`, then `adb version`. |
-| `No authorized ADB device found` | Check the OTG cable/adapter (data-capable, not charge-only), enable **USB debugging** on the target, and accept the RSA authorization dialog. Run `adb devices` to inspect state. |
-| Device shows `unauthorized` | Revoke USB debugging authorizations in Developer options on the target, reconnect, and accept the prompt again. |
-| Device shows `offline` | Unplug/replug the OTG cable, `adb kill-server && adb start-server`, and restart Termux. |
-| Attempts always report FAIL even for the right PIN | Increase `--delay` to `1.5–2.0`; try `--submit-key dpad_center`; try `--no-swipe` on older Android versions; check `pincracker.log` to see the reported focus (`Last focus` in the stats panel). Some OEM lock screens require an extra tap on "OK" — add it via `input keyevent 23` in `core/adb.py:submit()`. |
-| Screen keeps turning off | In target Settings, extend "Screen timeout" to 5–10 minutes or enable "Stay awake while charging". The tool calls `KEYCODE_WAKEUP` / `KEYCODE_POWER` whenever the display is asleep. |
-| Attempts are slow | Lower `--delay` (minimum ~0.6 s on fast devices). Each cycle runs several `adb shell` calls; USB OTG latency adds up. |
-| Timestamps stop / daemon errors | Re-seat the OTG cable. The engine retries transient errors with backoff and re-detects the device. |
-| Want to start over | Run without `--resume`; the stale state file is removed automatically. To also clear history: `rm -f pincracker.log pincracker.state.json`. |
-| Wrong PIN length chosen | Re-run with the correct `--length` (without `--resume`); a state file from another length is ignored. |
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `adb executable not found` | `android-tools` missing | `pkg install android-tools` |
+| `No authorized ADB device` / `unauthorized` | USB Debugging OFF or RSA not accepted | Accept the prompt on target; if debugging is OFF, use Mode C or D |
+| `get-state` says `offline` | Bad OTG cable or stale daemon | Replug cable; `adb kill-server && adb start-server` |
+| Serial port not listed | Missing OTG / USB-TTL driver or VCC back-feed | Check `dmesg`, use a 3.3 V CH340/CP2102 adapter, connect TX/RX/GND only |
+| `PING` gets no `PONG` | Wrong baud, swapped TX/RX, or firmware not flashed | Swap TX/RX, verify 115200 8N1, reflash `firmware/pico_hid.py` |
+| Bluetooth pairing fails | Lock screen blocks Bluetooth on this OEM | Pair before locking if possible; otherwise use Mode C (zero config) |
+| `bleak` / `pybluez` will not install | Missing BlueZ/D-Bus build deps on Termux | Skip Mode B; Modes A/C/D need neither package |
+| Attempts never register | Screen off, wrong submit key, or swipe needed | Extend screen timeout; try `--submit-key dpad_center` or `--no-swipe`; increase `--delay 2.0` |
+| Attempts are slow | Many `adb shell` round-trips over OTG | Lower `--delay` to ~0.8 on fast phones, or use Mode C |
+| Lockout / "Try again in 30 s" triggered | Android rate limiting | Stop (`Ctrl+C`), wait 5+ minutes, resume with `--lockout-model wait --delay 3.0`; consider `--fresh` only if you want to reset counters (Android's counter is on-device, not in the tool) |
+| Resume state corrupted | Battery death mid-write | Handled automatically: corrupt file is quarantined; run again (or pass `--state-path` to the backup to recover history) |
+| Wrong PIN length selected | State from another length | Re-run with correct `--length` (incompatible state is ignored) |
 
-## Project structure
+## Runtime estimates
 
-```
-pincracker-termux/
-├── pincracker.py          # CLI entry point, argparse, rich UI
-├── core/
-│   ├── __init__.py
-│   ├── adb.py             # ADB wrapper: connect, keyevents, unlock detection
-│   ├── engine.py          # dictionary + brute force, logging, resume state
-│   └── config.py          # defaults, keycodes, constants
-├── data/
-│   └── common_pins.json   # Phase A dictionary
-├── tests/
-│   └── test_pincracker.py # unit tests (no device needed)
-├── requirements.txt       # rich
-├── README.md              # this guide
-└── .gitignore
-```
+Worst case, exhaustive Phase B only, assuming **1.7 s per attempt**
+(`--delay 1.2` + ~0.5 s ADB/dumpsys overhead), running continuously:
+
+| Length | Combinations | Worst-case time |
+| --- | --- | --- |
+| 4 digits | 10,000 | **~4.7 hours** |
+| 6 digits | 1,000,000 | **~19.7 days** |
+| 8 digits | 100,000,000 | **~5.4 years** |
+
+Formula: `seconds ≈ (10^length + dictionary + weighted) × (delay + overhead)`.
+Phase C + Phase A usually resolve common PINs within minutes. Mode C's HID
+delivery is faster per keystroke, but operator hit/miss confirmation dominates.
+Android lockouts make real-world 6/8-digit runs slower still — see caveats.
+
+## Limitations and honest caveats
+
+**What CANNOT be automated:**
+
+1. **Turning on USB Debugging while the device is locked.** It is gated behind
+   the lock screen; this is precisely why Modes B/C/D exist.
+2. **Biometric (fingerprint/face), pattern, or alphabetic passwords.** This
+   tool only generates and types numeric PINs.
+3. **Detecting success in Modes B and C without help.** A USB/Bluetooth HID
+   keyboard is output-only; the microcontroller receives no lock-screen state.
+   The operator must confirm hits (or grant temporary ADB access for
+   verification). Mode A and Mode D detect success automatically.
+4. **Bypassing Android's anti-brute-force countermeasures.** Progressive
+   delays, cooldowns, SIM/Google lock, and factory-reset-after-N-failures are
+   enforced by the target OS and cannot be disabled from Termux. On many
+   modern Android builds, exhaustive 6/8-digit search is simply not feasible;
+   highly secured devices (e.g. Titan M / StrongBox rate limiting) may lock
+   permanently long before 10^6 attempts.
+5. **Termux acting directly as a BLE HID keyboard to stock Android.** Android
+   has no documented API for registering a phone as a BLE HID peripheral from
+   an unrooted app; Mode B therefore requires an external HID bridge that the
+   target pairs with, and pairing from the lock screen depends on the OEM.
+6. **Hardware failure or cable unplug mid-run.** The command that was in
+   flight is lost; state is saved after each completed attempt, so re-running
+   with `--resume` continues from the next candidate.
+7. **E2EE data.** Even after unlocking, encrypted data that requires a
+   separate password or hardware key is outside this tool's scope.
+
+## Verification checklist
+
+- [x] **Works with USB Debugging OFF?** Yes — Mode C sends HID keystrokes
+  through a Pico/Pro Micro that the target sees as a USB keyboard; Mode B uses
+  Bluetooth HID reports; Mode D needs no hardware at all.
+- [x] **Mode C requires zero target-side configuration?** Yes — Android has
+  built-in USB HID host drivers; the target only sees a keyboard, never an ADB
+  interface or pairing dialog.
+- [x] **Can resume an interrupted 8-digit run?** Yes — `pincracker.state.json`
+  stores `phase`, `phase_index` (up to 99,999,999), and a plan fingerprint;
+  `candidate_at(i, 8) = f"{i:08d}"` seeks to any index in O(1) with atomic
+  writes after every attempt.
+- [x] **UI usable on a phone screen?** Yes — 16-color ANSI only, all panels
+  capped at 54 columns, two-column stacked key/value cards, no wide tables;
+  verified at `COLUMNS=50`.
+- [x] **All 10^4 / 10^6 / 10^8 combinations reachable without duplicates or
+  gaps?** Yes — see the bijection proof in `engine/candidates.py` and
+  `tests/test_candidates.py`.
+- [x] **Honestly stated what cannot be automated?** Yes — see the seven items
+  above.
 
 ## Getting started on GitHub
 
-To publish this folder as its own repository, run from inside
-`pincracker-termux/`:
+Publish this folder as a standalone repository:
 
 ```bash
 cd pincracker-termux
 
 git init
 git add .
-git commit -m "Initial release: PinCracker-Termux"
+git commit -m "PinCracker-Termux v2: four-mode resumable PIN recovery"
 
-# Create an empty repository on GitHub first, then:
+# Create an empty repo on GitHub first, then:
 git remote add origin https://github.com/<YOUR_USERNAME>/<YOUR_REPO>.git
 git branch -M main
 git push -u origin main
 ```
 
-To get the code onto your primary phone later:
+Clone onto your primary phone later:
 
 ```bash
 pkg install git
 git clone https://github.com/<YOUR_USERNAME>/<YOUR_REPO>.git
 cd <YOUR_REPO>
 pip install -r requirements.txt
-python pincracker.py --dry-run
+python -m pytest -q
+python cli.py --detect-only
 ```
