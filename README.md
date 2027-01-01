@@ -34,7 +34,7 @@ running Termux. Offline, resumable, no root, no cloud, no telemetry.
 ## 2. Quick Start
 
 ```sh
-pkg install -y git && git clone https://github.com/<your-user>/Pin-Checker-.git
+pkg install -y git && git clone https://github.com/sujonahmeddev/Pin-Checker-.git
 cd Pin-Checker- && chmod +x install.sh run.sh && ./install.sh
 ./run.sh
 ```
