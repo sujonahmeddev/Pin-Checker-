@@ -796,8 +796,23 @@ Every menu uses numbers only: type the number shown and press ENTER. Any other
 key gets a friendly re-prompt. Run `./run.sh --resume` after a Ctrl+C to continue
 at the same screen. A plain `./run.sh` starts fresh and archives the old session.
 Using `--mode` or `--length` skips the wizard, so the run starts at once.
-The Connection Wait screen keeps polling for the cable and never falls back to
-manual mode on its own; an OTG hint appears after 30 seconds.
+### Connection Wait (no time limit)
+
+The Connection Wait screen has **no timeout**. It polls every second (termux-usb,
+adb and /sys) until a device is ready, and it never gives up or switches to manual
+mode by itself. The panel shows a spinner, the elapsed time (`⏱ Waiting: 02:47`),
+the active probes and the OTG hints. Keys that work during the wait:
+
+| Key | Action |
+|---|---|
+| `1` or Ctrl+C | Cancel the wait and return to mode select (progress saved) |
+| `c` | Return to mode select to pick a different mode |
+| `s` | Show a status snapshot (attempts, last result, probe results) for 8 seconds; the wait keeps running |
+| any other key | Ignored |
+
+When a device connects, the screen clears and shows the device, the chosen mode,
+the reason and `Connected after MM:SS`. Press `1` to continue to digit select.
+The stdlib fallback shows the same lines with a plain ASCII spinner.
 
 ## Command Reference
 
