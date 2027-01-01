@@ -1,0 +1,4 @@
+# Only Rich is required; all other modules use the Python standard library.
+# Android's "adb" binary is provided separately by Termux's android-tools package:
+#   pkg install android-tools
+rich>=13.7,<15
