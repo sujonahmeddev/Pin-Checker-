@@ -23,6 +23,10 @@ pkg update -y && pkg upgrade -y || warn "pkg update/upgrade had an issue; contin
 printf '[STEP] Installing python, android-tools (adb) and git...\n'
 pkg install -y python android-tools git || warn "pkg install had an issue; continuing."
 
+# Cable auto-detect uses termux-usb, which ships in the termux-api package.
+printf '[STEP] Installing termux-api (enables automatic cable detection)...\n'
+pkg install -y termux-api || warn "termux-api not installed; cable detection falls back to adb and sysfs probes. Also install the Termux:API app from F-Droid."
+
 # --- Python dependencies ---
 printf '[STEP] Installing Python dependencies from requirements.txt...\n'
 if command -v pip >/dev/null 2>&1; then
