@@ -30,6 +30,7 @@ running Termux. Offline, resumable, no root, no cloud, no telemetry.
   - [H. Uninstall, Reset and Reinstall](#h-uninstall-reset-and-reinstall)
 - [After Installation](#after-installation)
 - [Exiting & Stopping](#exiting--stopping)
+- [Guided wizard](#guided-wizard)
 - [Auto-detect](#auto-detect)
 - [Works WITHOUT USB Debugging](#works-without-usb-debugging)
 - [Mode decision tree](#mode-decision-tree)
@@ -773,18 +774,41 @@ The short list is a bet: it often finds common PINs within seconds.
   TRANSPORTS, ENGINE, UI, CLI). There are no package folders or relative
   imports, so it runs from any directory in Termux.
 
+## Guided wizard
+
+Running `./run.sh` with no mode or length flag opens a seven-screen wizard. Each screen
+is shown once, in this order:
+
+```
+Welcome -> Mode -> Connection Wait -> Digit Select -> Confirm -> Live Run -> Result
+```
+
+| Key | Action |
+|---|---|
+| ENTER | Accept the default and continue |
+| `b` | Go back one screen; choices you already made are kept |
+| Ctrl+C | Save wizard progress to `state/wizard.json` and exit (code 130) |
+
+Run `./run.sh --resume` after a Ctrl+C to continue at the same screen. Run
+`./run.sh --no-resume` to ignore saved wizard progress and any saved search.
+Using `--mode` or `--length` skips the wizard, so the run starts at once.
+The Connection Wait screen keeps polling for the cable and never falls back to
+manual mode on its own; an OTG hint appears after 30 seconds.
+
 ## Command Reference
 
 Every script and flag the tool exposes. Examples show the flag only; put
 `./run.sh` in front of them, for example `./run.sh --mode adb --no-swipe`.
-Rows marked *planned* do not exist yet and are not used in any command above.
+Any flag that sets a wizard value (`--mode`, `--length`) skips the guided wizard and runs
+the same search non-interactively. The only row marked *planned* is `--stop`; it does not
+exist yet and is not used in any command above.
 
 | Command / Flag | Default | Purpose | Example |
 |---|---|---|---|
 | `./install.sh` | — | Install packages, then self-test | `bash install.sh` |
 | `./run.sh` | — | Launch the tool | `./run.sh` |
-| `--length {4,6,8}` | ask | Skip the length question | `--length 6` |
-| `--mode {auto,adb,ble-hid,usb-hid,manual}` | auto | Force a mode | `--mode manual` |
+| `--length {4,6,8}` | ask | Skip the length question; giving it skips the wizard | `--length 6` |
+| `--mode {auto,adb,ble-hid,usb-hid,manual}` | auto | Force a mode; giving it skips the wizard | `--mode manual` |
 | `--delay SECONDS` | 1.2 | Pause between attempts | `--delay 1.5` |
 | `--strategy {full,dictionary}` | full | Short list or full search | `--strategy dictionary` |
 | `--max-attempts N` | none | Stop after N attempts | `--max-attempts 500` |
@@ -807,11 +831,11 @@ Rows marked *planned* do not exist yet and are not used in any command above.
 | `--bt-classic` | off | Classic Bluetooth HID (B) | `--bt-classic` |
 | `--version` | — | Print version, then exit | `--version` |
 | `--help` | — | Print all flags, then exit | `--help` |
-| `--resume` | planned | Explicit resume (automatic today) | not implemented |
-| `--no-resume` | planned | Ignore saved session once | not implemented |
+| `--resume` | off | Continue the wizard at its saved screen | `--resume` |
+| `--no-resume` | off | Ignore saved wizard progress and saved search | `--no-resume` |
 | `--stop` | planned | Stop a background session | not implemented |
-| `--log-path PATH` | planned | Choose the log file | not implemented |
-| `--state-path PATH` | planned | Choose the state file | not implemented |
+| `--log-path PATH` | logs/attempts.jsonl | Choose the attempt log file | `--log-path ./my.jsonl` |
+| `--state-path PATH` | state/session.json | Choose the session file (wizard progress is saved beside it) | `--state-path ./s.json` |
 
 ## Publishing to GitHub
 
