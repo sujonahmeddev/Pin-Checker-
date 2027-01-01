@@ -1,4 +1,4 @@
-# Only Rich is required; all other modules use the Python standard library.
-# Android's "adb" binary is provided separately by Termux's android-tools package:
-#   pkg install android-tools
-rich>=13.7,<15
+# Pinned, pure-Python dependencies that install cleanly on Termux (Android/aarch64).
+rich==13.9.4
+pyserial==3.5
+pytest==8.3.5
