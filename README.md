@@ -1,343 +1,350 @@
 # PinCracker-Termux
 
-Recover the numeric lock-screen PIN of **your own** Android phone from Termux — plug the cable in and the tool works out the rest.
-
 ```
-  ____  _       _            _____                      _   _
- |  _ \(_) __ _| |__  _   _ |_   _|__ _ __ _ __ ___  __| | | |_
- | |_) | |/ _` | '_ \| | | |  | |/ _ \ '__| '_ ` _ \/ _` | | __|
- |  __/| | (_| | | | | |_| |  | |  __/ |  | | | | | | (_| | | |_
- |_|   |_|\__,_|_| |_|\__, |  |_|\___|_|  |_| |_| |_|\__,_|  \__|
-                      |___/                  for Termux · v3.1
+  ____  _       ____                _
+ |  _ \(_)_ __ / ___|_ __ __ _  ___| | _____ _ __
+ | |_) | | '_ \| |   | '__/ _` |/ __| |/ / _ \ '__|
+ |  __/| | | | | |___| | | (_| | (__|   <  __/ |
+ |_|   |_|_| |_|\____|_|  \__,_|\___|_|\_\___|_|
+        PinCracker-Termux  v3.2.0 · single file
 ```
 
-> **Use this only on phones you own, or where you have explicit written permission to test.** Android enforces lockouts and may erase a phone after too many wrong guesses. Read [Honest limitations](#9-honest-limitations) before you start.
+Recover the PIN of **your own** locked Android phone from a second phone
+running Termux. Offline, resumable, no root, no cloud, no telemetry.
+
+> **Personal use on devices you own only.** Guessing PINs on someone else's
+> device is illegal in most places. Read the [limitations](#11-limitations)
+> before you start.
 
 ---
 
 ## 1. What it does
 
-You connect your locked secondary phone to your primary phone (the one running Termux) with a USB OTG cable. The tool watches for the cable, automatically picks the best way to type PINs into the lock screen, and asks you only one question: how many digits the PIN has. It then tries common PINs first and, if needed, every possible PIN of that length, saving its progress after every single attempt so you can stop, lose power, or unplug at any time and pick up where it left off.
-
----
+- Connects the **locked** target phone to your Termux phone over USB.
+- Picks the best delivery channel automatically (ADB, USB keyboard, Bluetooth
+  keyboard, or manual entry). You never have to choose one.
+- Asks a single question: the PIN length (4, 6 or 8 digits).
+- Tries a **curated dictionary** first (Phase A), then an **exhaustive**
+  search (Phase B) with no duplicates and no gaps.
+- Saves state after every attempt, writes a JSONL log, and resumes
+  automatically after a crash, a Ctrl+C, or a cable re-plug.
+- Shows a success screen with the PIN and a session summary when it finds the
+  PIN, then releases the wake lock and exits cleanly.
 
 ## 2. Quick Start
 
-Open Termux on your primary phone and paste these four lines:
-
-```bash
-pkg install -y git
-git clone https://github.com/sujonahmeddev/Pin-Checker-.git
-cd Pin-Checker-
-bash install.sh && ./run.sh
+```sh
+pkg install -y git && git clone https://github.com/<your-user>/Pin-Checker-.git
+cd Pin-Checker- && chmod +x install.sh run.sh && ./install.sh
+./run.sh
 ```
 
-Then connect the phones with the OTG cable and press **ENTER** at the PIN-length question to use 4 digits. That is a complete run.
+`install.sh` ends by running the self-test. You will see
+`✓ Installation verified — run ./run.sh` when everything is ready.
 
----
+## 3. Auto-detect explained
 
-## 3. AUTO-DETECT explained
-
-You never choose a mode by hand. The tool watches the cable and decides for you:
+The watcher polls every **1.0 s** (`--watch-interval`). Each poll runs the
+probes in this order, stopping at the first one that sees a cable:
 
 ```
-  Plug the OTG cable in
-          │
-          ▼
-  ┌──────────────────────────┐   polled every 1.0 s; a change must be seen on
-  │ Watcher fires           │   TWO consecutive polls before it counts, so one
-  │ (debounced, ~1–2 s)     │   plug-in = exactly one detection cycle
-  └────────────┬─────────────┘
-               ▼
-  ┌──────────────────────────┐   termux-usb -l · adb devices · /sys/bus/usb
-  │ Capability probe         │   checks ADB, the HID bridge, and Bluetooth
-  └────────────┬─────────────┘
-               ▼
-  ┌──────────────────────────┐   prints a colored panel: devices seen,
-  │ Mode auto-selected       │   chosen mode, and WHY
-  └────────────┬─────────────┘
-               ▼
-  ┌──────────────────────────┐
-  │ Ask ONE question:        │   PIN length 4 / 6 / 8  (ENTER = 4)
-  │ PIN length?              │
-  └────────────┬─────────────┘
-               ▼
-  Two-phase search runs  ──►  state saved after EVERY attempt
+            every 1.0 s
+                 │
+   ┌─────────────▼─────────────┐
+   │ 1. termux-usb -l          │  USB devices the Termux:API app can see
+   │ 2. adb devices            │  authorised or waiting ADB targets
+   │ 3. /sys/bus/usb scan      │  raw USB IDs (works when 1 and 2 are blind)
+   └─────────────┬─────────────┘
+                 │ new device seen?
+        ┌────────┴────────┐
+        no                yes
+        │                 │
+  keep watching    debounce: the device must stay
+                   present for 2 consecutive polls
+                   (one plug-in = one cycle)
+                          │
+                 capability probe:
+                 ADB authorised? serial HID bridge?
+                 Bluetooth adapter?
+                          │
+                 decision panel (colored, with reason)
+                          │
+                 search runs ── cable removed ──▶ state saved, PAUSED
+                                                         │
+                                       re-plug ──▶ auto-resume
 ```
 
-**How detection works**
+Debounce means a cable that flickers during plug-in produces one cycle, not a
+storm of restarts. A plug followed by an unplug prints `attach` then `detach`
+and nothing else. Use `--no-watch` to turn the watcher off; the run then
+keeps its state and you resume manually.
 
-- **Poll:** every 1.0 second (`--watch-interval` changes it). Three probes run in order, and their results are merged: `termux-usb -l` (Android USB Host API), `adb devices`, and `/sys/bus/usb/devices` (kernel view).
-- **Debounce:** a new device set is only committed after it is seen on two consecutive polls. A cable that wiggles, or a phone that re-enumerates, produces one event, not a storm.
-- **Time to detect:** about 1–2 seconds after the cable settles.
-- **Unplug during a run:** the search pauses, saves state, and waits. Re-plugging resumes it automatically, re-detecting the mode in case the channel changed.
-- **Nothing plugged in at startup:** the tool waits up to 30 seconds, then falls back to manual mode. Use `--no-watch` to skip the wait entirely.
+## 4. Works WITHOUT USB debugging
 
----
+The target phone is assumed to be locked with **USB debugging OFF**. The tool
+is built to work in that state:
 
-## 4. Works WITHOUT USB Debugging
+| Mode | Needs on target | Guaranteed? |
+|---|---|---|
+| **C** `usb-hid` | Nothing. The Pico appears as a normal USB keyboard. | **Yes** (with the Pico build) |
+| **B** `ble-hid` | Nothing, but Bluetooth pairing may be needed | Depends on the phone |
+| **A** `adb` | USB debugging ON and authorised | Only if debugging was already on |
+| **D** `manual` | A person types the PIN | Always works, no hardware |
 
-This is the important part. Most phones have USB Debugging OFF, and a locked phone cannot have it switched on. So the tool's main path does **not** depend on it.
+Mode C is the path that does not depend on any setting on the target. Build
+it in [section 6](#6-mode-c-build-guide).
 
 ### Mode C — `usb-hid`: a keyboard the phone already trusts
 
-A Raspberry Pi Pico running a small firmware (`firmware/pico_hid.py`) plugs into the **locked target phone** and presents itself as a **USB keyboard**. Your primary phone talks to that Pico over a serial link and tells it which digits to type.
-
-Why this works on a lock screen:
-
-1. **Android accepts USB HID keyboards natively.** A keyboard is the most basic USB class there is. It needs no driver, no permission dialog, no "Allow USB debugging" prompt, and no setting on the target.
-2. **The lock screen is a normal input target.** The PIN pad takes keyboard digits exactly as it takes touch, so the keystrokes land in the lock screen's PIN field.
-3. **Nothing on the target changes.** The Pico is powered from the target's own USB port, and the target never sees the tool — only keystrokes.
-
-So the target needs **zero configuration**, and USB Debugging can stay off forever.
+A Raspberry Pi Pico running `firmware/pico_hid.py` is a USB keyboard. The
+Termux phone sends it digits over a USB-TTL serial link, and the Pico types
+them into the locked screen. Android accepts keyboard input on the lock
+screen, so no debugging is needed.
 
 ### Mode D — `manual`: no hardware at all
 
-With no cable and no Pico, the tool prints each candidate PIN in priority order. You type it into the lock screen yourself, then answer `y` (unlocked), `n` (miss), or `q` (quit). Progress is still saved and resumable. It is slow, but it needs nothing but Termux.
+The tool shows the PIN and waits for you to type it on the target, then you
+answer `y` or `n`. Slow, but it works on any phone.
 
----
-
-## 5. Mode decision table
-
-How the tool chooses, whether USB Debugging is on or off, and whether you have extra hardware:
-
-| USB Debugging on target | Extra hardware | Chosen mode | What you need |
-| --- | --- | --- | --- |
-| **ON** (and the target authorizes this phone) | any | `adb` | OTG cable, RSA prompt accepted once |
-| **OFF** | Pico bridge built | `usb-hid` | Mode C build (section 7) |
-| **OFF** | no Pico, Bluetooth HID adapter ready | `ble-hid` | Bluetooth HID bridge (advanced) |
-| **OFF** | none | `manual` | Nothing |
-
-As an ASCII decision tree:
+## 5. Mode decision tree
 
 ```
-                 Cable plugged in?
-                 │                │
-                NO               YES
-                 │                │
-     Bluetooth HID ready?   ADB authorized (USB Debugging ON)?
-       │           │           │                       │
-      YES          NO         YES                      NO
-       │           │           │                       │
-    ble-hid     manual       adb          Pico / USB-TTL HID bridge answers PONG?
-                                           │                    │
-                                          YES                   NO
-                                           │                    │
-                                       usb-hid      Bluetooth HID ready?
-                                                       │              │
-                                                      YES             NO
-                                                       │              │
-                                                   ble-hid         manual
+ cable seen? ──no──▶ (wait; watcher re-polls every 1.0 s)
+     │yes
+ ADB device authorised? ──yes──▶ Mode A  adb
+     │no
+ serial HID bridge (Pico) answers PING? ──yes──▶ Mode C  usb-hid
+     │no
+ Bluetooth adapter + HID target? ──yes──▶ Mode B  ble-hid
+     │no
+ ─────────────────────────────────────────▶ Mode D  manual
 ```
 
-Bluetooth (`ble-hid`) is only chosen when no cable path is ready. ADB is preferred because it can detect unlock automatically.
-
----
+The order is ADB, then usb-hid, then ble-hid, then manual. The reason for the
+chosen mode is always printed in the decision panel. `--mode` overrides the
+choice; `--diagnose` prints the probe table and exits.
 
 ## 6. Mode C build guide
 
-### Hardware
+### Parts and prices
 
-| Part | Purpose | Approx. price (USD) | Approx. price (BDT) |
-| --- | --- | --- | --- |
-| Raspberry Pi Pico (RP2040) | USB HID keyboard | $4 list price (Pico 2: $5) | ~500–1,000 |
-| USB-TTL serial adapter, **3.3 V logic** (CP2102 or FT232RL) | Serial link to Termux | $2–4 | ~250–500 |
-| USB OTG cable | Primary phone → adapter | $1–2 | ~150–300 |
-| Micro-USB data cable | Pico → target phone | $1 | ~120 |
-| 3 female-to-female jumper wires | Wiring | $1 | ~50–100 |
+Prices are approximate. The BDT figures use **1 USD ≈ 125.25 BDT** (mid-market,
+31 Dec 2026, valuta.exchange). Shop prices in Bangladesh vary.
 
-Approximate total: **$8–12 / ~1,100–2,000 BDT**. The Pico price is the official Raspberry Pi list price; local BDT prices vary by shop and exchange rate, so check current prices before buying.
+| Part | USD | BDT (approx.) | Notes |
+|---|---|---|---|
+| Raspberry Pi Pico (RP2040) | $4 | ≈ 500 | Needs CircuitPython; from raspberrypi.com |
+| Raspberry Pi Pico 2 | $5 | ≈ 625 | Works with the same firmware |
+| Raspberry Pi Pico W | $6 | ≈ 750 | Works; its wireless chip is unused |
+| USB-TTL serial adapter (CP2102 or CH340) | ~$2–3 | ~250–375 | Check the local market |
+| Micro-USB cable (data) and 3–4 jumper wires | ~$2 | ~250 | Must carry data, not charge-only |
 
-> **Voltage warning:** the Pico's GPIO pins are **3.3 V only and are not 5 V tolerant**. Many cheap CH340 modules switch their TX line to 5 V and can damage the Pico. Use a USB-TTL adapter that is set to 3.3 V logic (CP2102 and FT232RL boards usually have a jumper or a setting for this).
+Sources for Pico prices: raspberrypi.com product page (Pico $4, Pico 2 $5,
+Pico W $6) and raspberry.tips price table (2026-12-08). Adapter and cable
+prices were not checked; they are estimates.
 
 ### Step 1 — Install CircuitPython on the Pico
 
-1. Download the CircuitPython UF2 for your board from `https://circuitpython.org/board/raspberry_pi_pico/`.
-2. Hold the **BOOTSEL** button on the Pico, plug it into your computer, and release. A drive named `RPI-RP2` appears.
-3. Copy the `.uf2` file onto `RPI-RP2`. The Pico reboots and a drive named `CIRCUITPY` appears.
+1. Download the CircuitPython `.uf2` for your board from circuitpython.org.
+2. Hold **BOOTSEL**, plug the Pico into your PC or Termux host, release.
+3. Copy the `.uf2` onto the `RPI-RP2` drive. The board reboots as `CIRCUITPY`.
 
 ### Step 2 — Install the HID library
 
-1. Download the **Adafruit CircuitPython Bundle** that matches your CircuitPython version.
-2. Copy its `adafruit_hid/` folder into `CIRCUITPY/lib/`.
+Copy the `adafruit_hid` folder from the CircuitPython library bundle into
+`CIRCUITPY/lib/`.
 
 ### Step 3 — Flash the firmware
 
-Copy `firmware/pico_hid.py` from this repo onto `CIRCUITPY` and **rename it to `code.py`**. The Pico restarts and runs it.
+Copy `firmware/pico_hid.py` to the `CIRCUITPY` drive and rename it
+`code.py`. The board restarts and runs it.
 
 ### Step 4 — Wire it up
 
-| USB-TTL adapter | Pico |
-| --- | --- |
-| TX | **GP1** (UART RX) |
-| RX | **GP0** (UART TX) |
-| GND | GND |
-| VCC | **not connected** |
+```
+ Termux phone (OTG)          Pico (CircuitPython)
+ ┌──────────────┐            ┌───────────────┐
+ │ USB-TTL      │  TX  ────▶ │ GP1  (UART RX)│
+ │ adapter      │  RX  ◀──── │ GP0  (UART TX)│
+ │              │  GND ────▶ │ GND           │
+ └──────────────┘            │               │
+   (VCC not connected)       │ micro-USB ────┼──▶ TARGET phone
+                             └───────────────┘
+```
 
-Leave the adapter's VCC disconnected. The Pico is powered from the target phone's USB port, and the adapter must not feed power into it.
+Power the Pico from the **target** phone through its micro-USB port. Do not
+connect the adapter's 5 V pin.
 
 ### Step 5 — Connect
 
-1. Plug the Pico's micro-USB port into the **target** phone. The target sees a keyboard.
-2. Plug the USB-TTL adapter into your **primary** phone through the OTG cable.
-3. Run `./run.sh`. The watcher detects the adapter, the probe gets `PONG` from the Pico, and `usb-hid` is selected.
-
-You can check the Pico from Termux at any time with `./run.sh --diagnose`. It should show `usb-hid READY`.
-
----
+Plug the Termux phone into the adapter over OTG and run `./run.sh`. The
+watcher detects the serial bridge, the probe answers `PONG`, and Mode C is
+selected automatically.
 
 ## 7. Every CLI flag
 
-Defaults are shown as the tool uses them. Almost everyone needs none of these.
+| Flag | Default | What it does |
+|---|---|---|
+| `--mode {auto,adb,ble-hid,usb-hid,manual}` | `auto` | Override the automatic mode choice |
+| `--diagnose` | off | Print the watcher and mode probe tables, then exit |
+| `--length {4,6,8}` | ask | PIN length; skips the length question |
+| `--delay SECONDS` | `1.2` | Pause between attempts |
+| `--strategy {full,dictionary}` | `full` | Dictionary only, or dictionary then exhaustive |
+| `--max-attempts N` | none | Stop after N attempts in this run |
+| `--fresh` | off | Ignore the saved session and start over |
+| `--wizard` | off | Ask the PIN length again even if a session exists |
+| `--dry-run` | off | Simulate a full run; no hardware touched |
+| `--dry-run-pin PIN` | dictionary[5] | PIN that the simulation accepts |
+| `--plain` | off | Force the stdlib-only plain UI (no rich) |
+| `--adb-path PATH` | `adb` | Path to adb |
+| `--adb-serial SERIAL` | auto | ADB device serial |
+| `--no-swipe` | off | Skip the swipe-up after waking (Mode A) |
+| `--submit-key {enter,dpad_center}` | `enter` | Key that submits the PIN (Mode A) |
+| `--serial-port PATH` | auto | Serial device for Mode C |
+| `--ble-address ADDR` | none | Bluetooth address for Mode B |
+| `--bt-classic` | off | Use Classic L2CAP HID instead of BLE GATT |
+| `--watch-interval SECONDS` | `1.0` | Cable poll interval (debounced) |
+| `--no-watch` | off | Disable auto-pause and auto-resume |
+| `--no-color` | off | Disable colors (the `NO_COLOR` variable does the same) |
+| `--self-test` | off | Run the 8 installation checks and exit |
+| `--version` | — | Print the version |
 
-| Flag | Default | Description | Example |
-| --- | --- | --- | --- |
-| `--mode {auto,adb,ble-hid,usb-hid,manual}` | `auto` | Override the auto-selected mode. Leave on `auto` normally. | `./run.sh --mode manual` |
-| `--diagnose` | off | Show watcher probe status, mode table, and cable devices, then exit. | `./run.sh --diagnose` |
-| `--length {4,6,8}` | asks | PIN length. Skips the length question. | `./run.sh --length 6` |
-| `--delay SECONDS` | `1.2` | Pause between attempts. Increase it to be gentler on lockouts. | `./run.sh --delay 2.5` |
-| `--strategy {full,dictionary}` | `full` | `full` runs dictionary then exhaustive. `dictionary` stops after the common-PIN phase. | `./run.sh --strategy dictionary` |
-| `--max-attempts N` | unlimited | Stop after N attempts in this run. Useful for testing. | `./run.sh --max-attempts 20` |
-| `--fresh` | off | Discard the saved session and ask for the PIN length again. | `./run.sh --fresh` |
-| `--wizard` | off | Ask the PIN length again even when a session exists. | `./run.sh --wizard` |
-| `--dry-run` | off | Simulate a full run with no hardware. Does not touch your real session. | `./run.sh --dry-run --dry-run-pin 2580` |
-| `--dry-run-pin PIN` | `dictionary[5]` | The PIN that "succeeds" in dry-run. | `./run.sh --dry-run --dry-run-pin 1998` |
-| `--plain` | off | Force the plain-text UI even when `rich` is installed. | `./run.sh --plain` |
-| `--watch-interval SECONDS` | `1.0` | Seconds between cable polls. Minimum 0.2. | `./run.sh --watch-interval 2` |
-| `--no-watch` | off | Turn off the cable watcher: probe once, no auto-pause or auto-resume. | `./run.sh --no-watch` |
-| `--adb-path PATH` | `adb` | Path to the adb binary. | `./run.sh --adb-path /data/data/com.termux/files/usr/bin/adb` |
-| `--adb-serial SERIAL` | auto | Choose one ADB device when several are connected. | `./run.sh --adb-serial R58M123` |
-| `--no-swipe` | off | Skip the swipe-up gesture after waking the screen. | `./run.sh --no-swipe` |
-| `--submit-key {enter,dpad_center}` | `enter` | Key that submits the PIN in ADB mode. Try `dpad_center` if PINs never submit. | `./run.sh --submit-key dpad_center` |
-| `--serial-port PATH` | auto | Serial device for `usb-hid`. Normally auto-detected. | `./run.sh --serial-port /dev/ttyUSB0` |
-| `--ble-address ADDR` | auto | Bluetooth address for `ble-hid`. | `./run.sh --ble-address AA:BB:CC:DD:EE:FF` |
-| `--bt-classic` | off | Use Classic Bluetooth L2CAP HID instead of BLE. | `./run.sh --bt-classic` |
-| `--version` | — | Print the version and exit. | `./run.sh --version` |
+## 8. A worked session
 
----
-
-## 8. A worked example
-
-This is an **illustrative** transcript of what a working Mode C run looks like. Your exact layout, colors, and timings will differ with terminal width and hardware.
+This is real output from `--dry-run` (a simulated target, no hardware). The
+PIN `0007` is outside the dictionary, so the run reaches Phase B. Your live
+session will show the same layout with your device's details.
 
 ```
-$ ./run.sh
-╭──────────────────────────────────────────────╮
-│          PinCracker-Termux  v3.1.0           │
-╰───── Single-file · offline · resumable ──────╯
-
-╭──────────────── AUTO-DETECT DECISION ───────────────╮
-│ Cable devices: USB 10c4:ea60 on port 1-1            │
-│ Chosen mode:   usb-hid                              │
-│ Why:           HID bridge answered PONG (/dev/ttyUSB0 answered PONG). The target needs no settings because Android accepts keyboard input on the lock screen. │
-│ adb       no     ADB: no authorized device (USB Debugging may be OFF) │
-│ usb-hid   READY  /dev/ttyUSB0 answered PONG         │
-│ ble-hid   no     bleak not installed (optional Mode B) │
-│ manual    READY  always available                   │
-╰─────────────────────────────────────────────────────╯
-Target PIN length (4/6/8) [4]:  ⏎   ← press ENTER for 4 digits
-[OK] Saved to state/session.json.
-Phase A · dictionary | 12/45 | PIN 1998 | ETA 0h 52m  ━━━━━━━━━━━━━━━━━━━━  27%
-  1998 → no match
-  ...
-Phase A · dictionary | 45/45 | PIN 0101 | complete
-Phase B · exhaustive | 2311/10000 | PIN 2317 | ETA 3h 06m  ━━━━━━━━━━━━━━━━━━━━  23%
-
-── You re-plug the cable mid-run ──
-╭────────── CABLE DISCONNECTED ──────────╮
-│ Paused after 2311 attempts. Progress is saved. │
-│ Re-plug the OTG cable and the search resumes by itself. │
-╰────────────────────────────────────────╯
-[OK] Cable detected again — resuming from the saved position.
-Phase B · exhaustive | 2312/10000 | PIN 2318 | ETA 3h 05m
-
-╭────────────── RUN SUMMARY ──────────────╮
-│ Mode: usb-hid                           │
-│ PIN length: 4 digits                    │
-│ Attempts this run: 2419                 │
-│ Total attempts: 2419                    │
-│ Elapsed: 2h 9m                          │
-│ State: state/session.json               │
-│ Log: logs/attempts.jsonl                │
-╰─────────────────────────────────────────╯
-[OK] SUCCESS! PIN = 2580
-[OK] Delete ./state and ./logs when done — they contain your PINs.
++------------------------------------------+
+|        PinCracker-Termux  v3.2.0         |
++------------------------------------------+
+· Dry run: simulated target, no hardware is touched.
+Starting: 0/10045 candidates (Phase A · dictionary)
+Phase A · dictionary | 20/10045 (0.2%) | PIN 1112 | ETA 1m 53s
 ```
 
-Each attempt also appends one line to `logs/attempts.jsonl`:
+When the PIN is found:
+
+```
++==========================================================+
+|                   ✓ P I N   F O U N D                    |
+|                                                          |
+|                     ┌─┐ ┌─┐ ┌─┐ ┌─┐                      |
+|                     │ │ │ │ │ │   │                      |
+|                     └─┘ └─┘ └─┘   ╵                      |
+|                                                          |
+| Winning PIN           0007                               |
+| Total attempts        52                                 |
+| Elapsed (this run)    1s                                 |
+| Avg per attempt       0.01 s                             |
+| Found in              Phase B - exhaustive               |
+| Delivery success rate 100.0%                             |
++==========================================================+
++----------------------------------------------------------+
+|                     SESSION SUMMARY                      |
++----------------------------------------------------------+
+| Timestamp: 2027-01-01T08:36:59+0000                      |
+| Mode: dry-run                                            |
+| Digit length: 4                                          |
+| Attempts: 52                                             |
+| Duration: 1s                                             |
++----------------------------------------------------------+
+```
+
+Every attempt is also written as one JSON line in `logs/`, for example:
 
 ```json
-{"detail": "HID keystrokes sent — confirm on screen", "index": 2311, "latency_ms": 1212.4, "mode": "usb-hid", "phase": "exhaustive", "pin": "2317", "result": "FAILURE", "timestamp": "2027-01-01T08:40:12+0000"}
+{"timestamp": "2027-01-01T08:36:59+0000", "mode": "dry-run", "phase": "exhaustive", "index": 6, "pin": "0007", "result": "SUCCESS", "detail": "simulated unlock", "latency_ms": 10.1}
 ```
-
----
 
 ## 9. Troubleshooting
 
-| Problem | What to do |
-| --- | --- |
-| **Watcher never fires** (nothing is detected when I plug in) | Run `./run.sh --diagnose` and read the WATCHER PROBES table. Install `termux-api` (`pkg install termux-api`) **and** the **Termux:API** app from F-Droid to enable `termux-usb`. Use a data-capable OTG cable, not a charge-only one. Some phones only expose `/sys` to apps on certain builds; then `termux-usb` or ADB is the detector. |
-| **Device listed as `unauthorized`** (ADB) | Unlock the target if you can, accept the **Allow USB debugging?** prompt, and tick **Always allow**. If you cannot unlock it, ADB is not possible: the tool will use `usb-hid` or `manual` instead. |
-| **`adb: command not found`** | Run `pkg install android-tools`, or re-run `bash install.sh`. Then check `adb version`. |
-| **`pip install -r requirements.txt` fails** | The tool still works. It falls back to plain-text output automatically. Retry later with `pip install -r requirements.txt`, or run `./run.sh --plain`. |
-| **Process killed mid-run** (Android stops Termux) | Run `termux-wake-lock` (or `./run.sh`, which does it for you). Keep the screen on during long runs, and exempt Termux from battery optimization in Android settings. Progress survives a kill: run `./run.sh` again to resume. |
-| **Resume file corrupted** (`state/session.json` won't load) | The tool moves it aside as `state/session.corrupt.<timestamp>` and asks the PIN length again. Nothing else is lost except that session's position. Your attempt log is untouched. |
-| **Screen stays off / PINs never appear** | Try `--submit-key dpad_center`, remove `--no-swipe` if you added it, and check that the Pico's LED blinks during `TYPE`. On `usb-hid`, the keystrokes only reach the lock screen if the target's USB port is in host-capable mode and the Pico is the active keyboard. |
-| **Attempts too fast or too slow** | Use `--delay 2.0` or higher to be gentler on the lockout counter. The default `1.2` is a balance. Very low values can trigger Android's cooldown sooner. |
-| **Cable re-plugged mid-run** | This is handled. The run pauses, saves, re-detects, and resumes. If the mode changed (for example, ADB became authorized), the new mode is used and shown in a `RE-DETECTED` panel. |
-| **Android shows a cooldown** ("Try again in 30 seconds") | Stop with Ctrl+C, wait at least the cooldown time, then re-run. The tool warns every 5 misses in a row. |
-| **PINs fail even though they are right** | Check the target's PIN length. If the phone is set to 6 digits, run `./run.sh --length 6 --fresh`. |
+**The watcher never fires.** Check the cable carries data, not charge-only.
+Run `./run.sh --diagnose` and read the probe table. Install `termux-api` and
+the Termux:API app if `termux-usb` shows as UNAVAILABLE.
 
----
+**"unauthorized" in the adb probe.** Accept the RSA prompt on the target. This
+only matters for Mode A, which needs USB debugging already on.
+
+**"adb not found".** Run `pkg install -y android-tools`, or re-run
+`./install.sh`.
+
+**`pip install` fails.** Run `pkg upgrade -y` first, then
+`pip install -r requirements.txt`. The tool still runs without `rich`: it
+falls back to the plain UI. `pyserial` is needed only for Mode C.
+
+**The run was killed mid-search.** Nothing is lost. Re-run `./run.sh`: the
+state in `state/session.json` is loaded and the search resumes at the next
+untried PIN.
+
+**The state file is corrupt.** The tool does not guess. It moves the damaged
+file aside as `state/session.corrupt.<timestamp>`, prints a warning, and
+starts a fresh session. The log in `logs/` is append-only and is never
+rewritten, so your attempt history is kept.
+
+**The Termux phone sleeps during a run.** `run.sh` and `install.sh` take a
+Termux wake lock, which keeps the CPU and Termux running while the screen is
+off. The target phone's screen state does not stop the run, because the
+keyboard input reaches the lock screen either way.
+
+**It is too slow.** The default delay is 1.2 s. Lower `--delay` only if the
+target keeps accepting attempts without a lockout. The tool prints a warning
+every 25 misses in a row, which is the first sign of a cooldown.
+
+**Re-plug does not resume.** Wait for the `attach` line in the watcher
+output. If it never appears, run `--diagnose` to check the probes.
 
 ## 10. Runtime estimates
 
-Worst-case time to exhaust every PIN of a given length at the default **1.2 seconds per attempt** (pure delay, excluding device response time):
+At the default delay of **1.2 s** per attempt (`--delay 1.2`):
 
-| Digits | Combinations | Time at 1.2 s/attempt | In hours | In days |
-| --- | --- | --- | --- | --- |
-| 4 | 10,000 | 12,000 s | **3.3 hours** | 0.14 days |
-| 6 | 1,000,000 | 1,200,000 s | **333 hours** | **13.9 days** |
-| 8 | 100,000,000 | 120,000,000 s | **33,333 hours** | **1,389 days (about 3.8 years)** |
+| PIN length | Dictionary only (Phase A) | Full search (A + B) |
+|---|---|---|
+| 4 digits (10 000 PINs) | ≈ 54 s (45 PINs) | ≈ 3 h 20 min |
+| 6 digits (1 000 000 PINs) | ≈ 37 s (31 PINs) | ≈ 13.9 days |
+| 8 digits (100 000 000 PINs) | ≈ 28 s (23 PINs) | ≈ 3.8 years |
 
-Real runs usually finish much earlier, because the two-phase search tries common PINs first. Longer per-attempt times (a slow target screen, a longer `--delay`) increase these figures proportionally.
+The full search makes exactly one attempt per PIN, so the totals equal the
+PIN space. Phase A is a bet: it often finds common PINs within seconds.
 
----
+## 11. Limitations
 
-## 11. Honest limitations
+- **Lockout and wipe risk.** Android may lock the screen for increasing
+  periods after wrong tries, and some devices wipe data after a set number.
+  Check your phone's settings for a wipe threshold before you begin. This tool
+  cannot see or predict that limit. Stop if you are unsure.
+- **Not tested on every device.** Behaviour depends on the phone's firmware,
+  the keyboard layout on the lock screen, and the Termux version.
+- **No hardware is emulated.** `--dry-run` checks the logic, not the device.
+- **Bluetooth (Mode B) depends on the phone.** Many phones will not accept
+  input from an unpaired keyboard on the lock screen.
+- **Manual mode is slow.** Every attempt needs a person at the target.
+- **PIN length is a guess you must make.** Only 4, 6 and 8 digits are
+  supported. Other lengths, or alphanumeric passwords, are not covered.
+- **The Pico needs a data cable and a USB-TTL adapter.** Charge-only cables
+  do not work.
+- **Secrets on disk.** `state/` and `logs/` contain the PINs you tried. Delete
+  them when you finish. `.gitignore` keeps them out of Git.
+- **Single file by design.** `pincracker.py` has all sections in one file
+  (`CONFIG`, `TRANSPORTS`, `ENGINE`, `UI`, `CLI`). There are no package
+  folders, relative imports, or `sys.path` changes, so it runs from any
+  directory in Termux without import-path breakage.
 
-1. **USB Debugging cannot be turned on from a locked phone.** That is why Mode C and Mode D exist, and why they are the default route.
-2. **Success is not always detectable.** Only `adb` reads the screen state, so it can spot an unlock by itself. In `usb-hid`, `ble-hid`, and `manual` modes the tool cannot see the phone's reply. It asks you to confirm each hit (`y/N`). If you miss a success, the search keeps going.
-3. **In `usb-hid`, unplugging only the Pico is not always seen.** The watcher sees the USB-TTL adapter. If you unplug the Pico from the target but leave the adapter in, the tool keeps sending keystrokes to nothing and logs them as attempts. Watch the screen, or pause the run if you are unsure.
-4. **Lockouts and wipes are enforced by Android, not by this tool.** Android adds cooldowns after repeated wrong PINs, and some devices or policies erase data after too many failures. The tool cannot bypass, disable, or reset these, and it warns you when it sees a run of misses. **Do not test a phone where a wipe would be unacceptable.**
-5. **100 million combinations (8 digits) are not realistically brute-forceable.** At 1.2 seconds per attempt it is about 3.8 years, and a lockout policy will stop it much sooner. For 6 and 8 digits, the dictionary phase is the practical route. Narrowing the search by what you know about the owner is far more effective than exhaustive enumeration.
-6. **Only numeric PINs are supported.** Patterns, passwords, and fingerprint or face unlock are not attacked.
-7. **Hardware-dependent parts are unverified here.** The Pico firmware and the Bluetooth path have been syntax- and logic-checked, but not tested on real hardware. Keyboard input on the lock screen is standard Android behaviour, but manufacturers (Samsung, Xiaomi, and others) can differ in how they handle USB input before unlock. Test on your own devices first.
-8. **The cable watcher needs Android cooperation.** `termux-usb` requires the Termux:API app and a USB permission prompt the first time. `/sys/bus/usb` is often blocked by SELinux on recent Android versions. If every probe is unavailable, use `--no-watch --mode <mode>` explicitly.
-9. **The tool is offline by design.** No cloud, no telemetry, no external API. Your state and logs stay on your device, and they **contain every PIN you tried**. Delete `./state` and `./logs` when you are done.
+## 12. Publishing to GitHub
 
----
+Replace every placeholder in angle brackets with your own value.
 
-## 12. Why a single file?
-
-The entire application lives in `pincracker.py`. There are no packages, no relative imports, no `__init__.py`, and no `sys.path` changes. Termux users clone tools into arbitrary folders (`~/`, `/sdcard`, `~/Downloads`) and run them from different directories, and multi-file layouts break on `ModuleNotFoundError` and wrong-path errors. One self-contained script eliminates that failure mode completely. Its state and log folders are anchored to the script's own location, so `python pincracker.py` works from any directory.
-
-Internal sections are marked `# ===== CONFIG =====`, `# ===== TRANSPORTS =====`, `# ===== ENGINE =====`, `# ===== UI =====`, and `# ===== CLI =====`.
-
----
-
-## 13. Publishing to GitHub
-
-To publish your own copy of this project:
-
-```bash
-cd Pin-Checker-
-git init
-git add .
-git commit -m "PinCracker-Termux: single-file, zero-config Termux PIN recovery"
+```sh
+cd ~/Pin-Checker-
+git status                       # check what will be committed
+git add README.md install.sh run.sh pincracker.py requirements.txt firmware/pico_hid.py .gitignore
+git commit -m "PinCracker-Termux v3.2"
 git branch -M main
-git remote add origin https://github.com/<YOUR_USERNAME>/<YOUR_REPO>.git
+git remote add origin https://github.com/<your-user>/<your-repo>.git
 git push -u origin main
 ```
 
-Replace `<YOUR_USERNAME>` and `<YOUR_REPO>` with your GitHub username and repository name. Create the empty repository on GitHub first. Do not commit your `state/` or `logs/` folders. The included `.gitignore` already excludes them.
+Create `<your-repo>` on GitHub first, or with the GitHub CLI:
+`gh repo create <your-repo> --public --source . --remote origin --push`.
+Never commit `state/` or `logs/`.

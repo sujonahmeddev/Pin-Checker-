@@ -14,12 +14,18 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import textwrap
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -29,7 +35,7 @@ from typing import Any, Callable, Iterable, Optional
 # ===== CONFIG =====
 
 APP_NAME = "PinCracker-Termux"
-VERSION = "3.1.0"
+VERSION = "3.2.0"
 LENGTHS = (4, 6, 8)
 MODES = ("auto", "adb", "ble-hid", "usb-hid", "manual")
 
@@ -70,7 +76,7 @@ HID_DIGITS = {"0": 0x27, "1": 0x1E, "2": 0x1F, "3": 0x20, "4": 0x21,
               "5": 0x22, "6": 0x23, "7": 0x24, "8": 0x25, "9": 0x26}
 HID_ENTER = 0x28
 HID_BACKSPACE = 0x2A
-LOCKOUT_WARN_EVERY = 5
+LOCKOUT_WARN_EVERY = 25
 CABLE_MODES = ("adb", "usb-hid")  # modes whose channel is the physical cable
 
 # Category justification (why humans actually choose these PINs):
@@ -109,9 +115,11 @@ COMMON_PINS: dict[int, dict[str, list[str]]] = {
 
 # Optional dependencies — the app works even when none of these are installed.
 try:
-    from rich.console import Console
+    from rich import box as rich_box
+    from rich.align import Align
+    from rich.console import Console, Group
+    from rich.live import Live
     from rich.panel import Panel
-    from rich.progress import BarColumn, Progress, TaskProgressColumn, TextColumn, TimeElapsedColumn
     from rich.table import Table
     from rich.text import Text
     HAS_RICH = True
@@ -182,45 +190,224 @@ def pin_at(index: int, length: int) -> str:
 
 # ===== UI =====
 
+MAX_WIDTH = 60          # widest layout; fits a portrait phone screen
+MILESTONE_EVERY = 100   # "still searching" line every N attempts
+BAR_WIDTH = 26
 
-class BaseUI:
-    """Common interface so the engine never cares whether rich is installed."""
+ANSI = {
+    "success": "\x1b[1;32m", "progress": "\x1b[33m", "warn": "\x1b[33m",
+    "failure": "\x1b[1;31m", "info": "\x1b[36m", "mode": "\x1b[1;35m",
+    "bright": "\x1b[1;92m", "reset": "\x1b[0m",
+}
+RICH_STYLE = {
+    "success": "bold green", "progress": "yellow", "warn": "yellow",
+    "failure": "bold red", "info": "cyan", "mode": "bold magenta",
+}
+SYMBOLS_UNICODE = {"success": "✓", "failure": "✗", "warn": "!", "mode": "»", "info": "·"}
+SYMBOLS_ASCII = {"success": "[OK]", "failure": "[FAIL]", "warn": "[!]", "mode": ">", "info": "-"}
 
-    name = "base"
+# Three rows of block digits, three columns each. The ASCII twin is used on
+# terminals that cannot print box-drawing characters.
+BIG_FONT_UNICODE = {
+    "0": ("┌─┐", "│ │", "└─┘"), "1": (" ╷ ", " │ ", " ┴ "), "2": ("┌─┐", "┌─┘", "└─┘"),
+    "3": ("╶─┐", " ─┤", "╶─┘"), "4": ("╷ ╷", "└─┤", "  ╵"), "5": ("┌─┘", "└─┐", "└─┘"),
+    "6": ("┌─┐", "├─┐", "└─┘"), "7": ("┌─┐", "  │", "  ╵"), "8": ("┌─┐", "├─┤", "└─┘"),
+    "9": ("┌─┐", "└─┤", "╶─┘"),
+}
+BIG_FONT_ASCII = {
+    "0": (" _ ", "| |", "|_|"), "1": ("   ", " | ", " | "), "2": (" _ ", " _|", "|_ "),
+    "3": (" _ ", " _|", " _|"), "4": ("   ", "|_|", "  |"), "5": (" _ ", "|_ ", " _|"),
+    "6": (" _ ", "|_ ", "|_|"), "7": (" _ ", "  |", "  |"), "8": (" _ ", "|_|", "|_|"),
+    "9": (" _ ", "|_|", " _|"),
+}
+
+
+def want_color(no_color: bool) -> bool:
+    """Return True when ANSI colors should be used (honours NO_COLOR)."""
+    return not no_color and not os.environ.get("NO_COLOR") and sys.stdout.isatty()
+
+
+def utf8_terminal() -> bool:
+    """Return True when stdout can print box-drawing characters."""
+    return "utf" in (getattr(sys.stdout, "encoding", None) or "").lower()
+
+
+def big_pin_lines(pin: str, unicode_ok: bool = True) -> list[str]:
+    """Render a PIN as three rows of block digits (at most 31 columns)."""
+    font = BIG_FONT_UNICODE if unicode_ok else BIG_FONT_ASCII
+    return [" ".join(font[digit][row] for digit in pin) for row in range(3)]
+
+
+def phase_label(phase: str) -> str:
+    """Return the human-readable name of a search phase."""
+    names = {"dictionary": "Phase A - dictionary", "exhaustive": "Phase B - exhaustive"}
+    return names.get(phase, phase or "-")
+
+
+def clip(text: str, limit: int) -> str:
+    """Shorten ``text`` to at most ``limit`` characters."""
+    return text if len(text) <= limit else text[: max(0, limit - 1)] + "~"
+
+
+@dataclass(frozen=True)
+class SuccessInfo:
+    """Everything the success screen needs to celebrate a found PIN."""
+
+    pin: str
+    mode: str
+    pin_length: int
+    attempts: int          # total attempts in the session
+    run_attempts: int      # attempts made in this run
+    elapsed: float         # active seconds in this run (pauses excluded)
+    phase: str
+    transport_errors: int
+
+
+def success_stats(info: SuccessInfo) -> list[tuple[str, str]]:
+    """Return the celebration statistics as ``(label, value)`` rows.
+
+    The delivery success rate is attempts that reached the target divided by
+    attempts plus transport errors; errors are retried and not counted as tries.
+    """
+    avg = info.elapsed / info.run_attempts if info.run_attempts else 0.0
+    handled = info.attempts + info.transport_errors
+    rate = 100.0 * info.attempts / handled if handled else 100.0
+    return [
+        ("Winning PIN", info.pin),
+        ("Total attempts", str(info.attempts)),
+        ("Elapsed (this run)", format_duration(info.elapsed)),
+        ("Avg per attempt", f"{avg:.2f} s"),
+        ("Found in", phase_label(info.phase)),
+        ("Delivery success rate", f"{rate:.1f}%"),
+    ]
+
+
+def summary_rows(summary: dict[str, Any]) -> list[tuple[str, str]]:
+    """Return the saved session summary as ``(label, value)`` rows."""
+    return [
+        ("Timestamp", str(summary.get("timestamp", "-"))),
+        ("Mode", str(summary.get("mode", "-"))),
+        ("Digit length", str(summary.get("digit_length", "-"))),
+        ("Attempts", str(summary.get("attempts", "-"))),
+        ("Duration", str(summary.get("duration", "-"))),
+    ]
+
+
+class PlainUI:
+    """Stdlib-only UI with ASCII borders and optional ANSI colors.
+
+    This is also the base class of RichUI, so both renderings share one
+    interface and the engine never depends on ``rich``.
+    """
+
+    name = "plain"
+
+    def __init__(self, color: bool = False, unicode_ok: bool = False) -> None:
+        self.color = color
+        self.unicode_ok = unicode_ok
+        self._last_printed = -1
+
+    def paint(self, text: str, style: str = "info") -> str:
+        """Wrap ``text`` in the ANSI code for ``style`` when colors are on."""
+        code = ANSI.get(style) if self.color else None
+        return f"{code}{text}{ANSI['reset']}" if code else text
+
+    def symbol(self, style: str) -> str:
+        """Return the status glyph for ``style`` (ASCII-safe when needed)."""
+        table = SYMBOLS_UNICODE if self.unicode_ok else SYMBOLS_ASCII
+        return table.get(style, "")
+
+    def _row(self, text: str, inner: int, style: str = "info", center: bool = False,
+             content_style: Optional[str] = None) -> str:
+        content = clip(text, inner)
+        content = content.center(inner) if center else content.ljust(inner)
+        if content_style:
+            content = self.paint(content, content_style)
+        bar = self.paint("|", style)
+        return f"{bar} {content} {bar}"
+
+    def box(self, title: str, lines: Iterable[str], style: str = "info",
+            width: int = MAX_WIDTH, center: bool = False) -> None:
+        """Print a bordered block that never exceeds ``width`` columns."""
+        inner = width - 4
+        body: list[str] = []
+        for line in lines:
+            body.extend(textwrap.wrap(line, inner) or [""])
+        edge = self.paint("+" + "-" * (width - 2) + "+", style)
+        print(edge)
+        if title:
+            print(self._row(title, inner, style, center=True))
+            print(self.paint("+" + "-" * (width - 2) + "+", style))
+        for line in body:
+            print(self._row(line, inner, style, center))
+        print(edge, flush=True)
 
     def banner(self) -> None:
-        """Print the application title."""
+        """Print the application title block."""
+        self.box(f"{APP_NAME}  v{VERSION}", ["Single-file - offline - resumable"],
+                 "info", width=44, center=True)
 
     def say(self, text: str, style: str = "info") -> None:
-        """Print a single styled line."""
-        print(text, flush=True)
+        """Print one styled line, wrapped to the phone width."""
+        sym = self.symbol(style)
+        prefix = f"{sym} " if sym else ""
+        for line in textwrap.wrap(prefix + text, MAX_WIDTH) or [""]:
+            print(self.paint(line, style), flush=True)
 
     def panel(self, title: str, lines: Iterable[str], style: str = "info") -> None:
         """Print a bordered block of lines."""
-        print(f"--- {title} ---")
-        for line in lines:
-            print("  " + line)
-        print(flush=True)
+        self.box(title, lines, style)
 
     def table(self, title: str, headers: list[str], rows: list[list[str]]) -> None:
-        """Print a compact aligned table."""
-        widths = [max(len(str(h)), *(len(str(r[i])) for r in rows))
-                  for i, h in enumerate(headers)] if rows else [len(h) for h in headers]
-        print(f"--- {title} ---")
-        print("  " + "  ".join(str(h).ljust(widths[i]) for i, h in enumerate(headers)))
-        for row in rows:
-            print("  " + "  ".join(str(c).ljust(widths[i]) for i, c in enumerate(row)))
+        """Print an aligned table that fits the phone width."""
+        cols = len(headers)
+        cell_max = max(6, (MAX_WIDTH - 2 - 2 * (cols - 1)) // cols)
+        heads = [clip(str(h), cell_max) for h in headers]
+        cells = [[clip(str(c), cell_max) for c in row] for row in rows]
+        widths = [max([len(heads[i])] + [len(row[i]) for row in cells]) for i in range(cols)]
+        print(self.paint(title, "info"))
+        print(("  ".join(h.ljust(widths[i]) for i, h in enumerate(heads))).rstrip())
+        print("  ".join("-" * widths[i] for i in range(cols)))
+        for row in cells:
+            print(("  ".join(c.ljust(widths[i]) for i, c in enumerate(row))).rstrip())
         print(flush=True)
 
     def progress_start(self, total: int, done: int = 0, label: str = "") -> None:
-        """Begin progress reporting."""
+        """Announce the start of a search."""
+        self._last_printed = done
+        self.say(f"Starting: {done}/{total} candidates ({label})", "progress")
 
-    def progress_update(self, done: int, total: int, label: str,
-                        pin: str, eta: float) -> None:
-        """Update progress reporting."""
+    def progress_update(self, done: int, total: int, label: str, pin: str, eta: float,
+                        elapsed: float = 0.0, rate: float = 0.0) -> None:
+        """Print a progress line every 20 attempts (no screen flooding)."""
+        if done - self._last_printed >= 20 or done == total:
+            self._last_printed = done
+            pct = (done / total * 100) if total else 0.0
+            short = label.split(" · ")[0]  # "Phase A" / "Phase B" keeps the line short
+            self.say(f"{short} {done}/{total} ({pct:.1f}%) PIN {pin} "
+                     f"ETA {format_duration(eta)}", "progress")
 
     def progress_stop(self) -> None:
-        """Finish progress reporting."""
+        """Nothing to tear down in plain mode."""
+
+    def milestone(self, attempts: int, label: str) -> None:
+        """Print the small success-lite confirmation line."""
+        self.say(f"{attempts} attempts - still searching ({label})", "success")
+
+    def success(self, info: SuccessInfo) -> None:
+        """Print the PIN FOUND celebration in ASCII."""
+        inner = MAX_WIDTH - 4
+        edge = self.paint("+" + "=" * (MAX_WIDTH - 2) + "+", "success")
+        print(edge)
+        print(self._row(f"{self.symbol('success')} P I N   F O U N D",
+                        inner, "success", True, "bright"))
+        print(self._row("", inner, "success"))
+        for line in big_pin_lines(info.pin, self.unicode_ok):
+            print(self._row(line, inner, "success", True, "bright"))
+        print(self._row("", inner, "success"))
+        for label, value in success_stats(info):
+            print(self._row(f"{label:<22}{value}", inner, "success"))
+        print(edge, flush=True)
 
     def ask(self, prompt: str, default: str = "", eof_raises: bool = False) -> str:
         """Prompt the user; return ``default`` on empty input or EOF.
@@ -236,119 +423,112 @@ class BaseUI:
         return answer or default
 
     def summary(self, found: bool, pin: Optional[str], rows: list[tuple[str, str]]) -> None:
-        """Print the final outcome and statistics."""
+        """Print the final outcome and statistics for a run that did not succeed."""
         self.panel("RUN SUMMARY", [f"{k}: {v}" for k, v in rows],
                    "success" if found else "failure")
-        if found:
-            self.say(f"SUCCESS! PIN = {pin}", "success")
-        else:
-            self.say("No match yet — re-run to auto-resume.", "failure")
+        self.say("No match yet — re-run to auto-resume.", "failure")
 
 
-class PlainUI(BaseUI):
-    """Stdlib-only UI used when rich is unavailable or --plain is passed."""
-
-    name = "plain"
-    _last_printed = -1
-
-    def banner(self) -> None:
-        print("=" * 46)
-        print(f"  {APP_NAME} v{VERSION}")
-        print("  Single-file · offline · resumable")
-        print("=" * 46, flush=True)
-
-    def say(self, text: str, style: str = "info") -> None:
-        prefix = {"success": "[OK] ", "failure": "[!] ", "warn": "[!] "}.get(style, "")
-        print(prefix + text, flush=True)
-
-    def panel(self, title: str, lines: Iterable[str], style: str = "info") -> None:
-        body = list(lines)
-        width = max([len(title)] + [len(line) for line in body] + [30]) + 4
-        print("+" + "-" * width + "+")
-        print("| " + title.center(width - 2) + " |")
-        print("|" + "-" * width + "|")
-        for line in body:
-            print("| " + line.ljust(width - 2) + " |")
-        print("+" + "-" * width + "+", flush=True)
-
-    def progress_start(self, total: int, done: int = 0, label: str = "") -> None:
-        self._last_printed = done
-        self.say(f"Starting: {done}/{total} candidates ({label})")
-
-    def progress_update(self, done: int, total: int, label: str,
-                        pin: str, eta: float) -> None:
-        if done - self._last_printed >= 20 or done == total:
-            self._last_printed = done
-            pct = (done / total * 100) if total else 0
-            self.say(f"{label} | {done}/{total} ({pct:.1f}%) | PIN {pin} | "
-                     f"ETA {format_duration(eta)}")
-
-    def progress_stop(self) -> None:
-        print(flush=True)
-
+BaseUI = PlainUI  # name used by type hints across the file
 
 if HAS_RICH:
-    class RichUI(BaseUI):
-        """Rich-powered UI with 16-color panels, tables, and a live progress bar."""
+    class RichUI(PlainUI):
+        """Rich-powered UI: panels, tables, a Live progress display, and colors."""
 
         name = "rich"
 
-        def __init__(self) -> None:
-            self.console = Console(color_system="standard", highlight=False)
-            self.progress: Optional[Progress] = None
-            self.task_id: Any = None
+        def __init__(self, color: bool = True) -> None:
+            super().__init__(color=color, unicode_ok=True)
+            self.width = MAX_WIDTH
+            self.console = Console(width=self.width, highlight=False, emoji=False,
+                                   color_system="standard" if color else None)
+            self._live: Optional[Live] = None
+            self._state: dict[str, Any] = {}
 
         def banner(self) -> None:
-            self.console.print(
-                Panel(Text(f"{APP_NAME}  v{VERSION}", style="bold white", justify="center"),
-                      subtitle="Single-file · offline · resumable",
-                      border_style="cyan", width=48)
-            )
+            title = Text.assemble((APP_NAME, "bold white"), f"  v{VERSION}")
+            self.console.print(Panel(Align.center(title),
+                                     subtitle="Single-file · offline · resumable",
+                                     border_style="cyan", width=self.width,
+                                     box=rich_box.ROUNDED))
 
         def say(self, text: str, style: str = "info") -> None:
-            color = {"success": "bold green", "failure": "bold red",
-                     "warn": "bold yellow", "mode": "bold magenta"}.get(style, "cyan")
-            self.console.print(Text(text, style=color))
+            sym = self.symbol(style)
+            self.console.print(Text(f"{sym} {text}" if sym else text,
+                                    style=RICH_STYLE.get(style, "cyan")))
 
         def panel(self, title: str, lines: Iterable[str], style: str = "info") -> None:
-            color = {"success": "green", "failure": "red",
-                     "warn": "yellow"}.get(style, "cyan")
-            self.console.print(Panel("\n".join(lines), title=title,
-                                     border_style=color, width=54))
+            wrapped = [w for line in lines for w in (textwrap.wrap(line, self.width - 4) or [""])]
+            body = Group(*[Text(line) for line in wrapped])
+            self.console.print(Panel(body, title=title, title_align="left",
+                                     border_style=RICH_STYLE.get(style, "cyan"),
+                                     width=self.width, box=rich_box.ROUNDED))
 
         def table(self, title: str, headers: list[str], rows: list[list[str]]) -> None:
-            table = Table(title=title, border_style="cyan", show_lines=False)
+            table = Table(title=title, width=self.width, box=rich_box.ROUNDED,
+                          header_style="bold cyan", border_style="cyan")
             for header in headers:
-                table.add_column(header, style="cyan", overflow="fold")
+                table.add_column(header, overflow="fold")
             for row in rows:
                 table.add_row(*[str(cell) for cell in row])
             self.console.print(table)
 
-        def progress_start(self, total: int, done: int = 0, label: str = "") -> None:
-            self.progress = Progress(
-                TextColumn("{task.fields[label]}"),
-                BarColumn(bar_width=16),
-                TaskProgressColumn(),
-                TimeElapsedColumn(),
-                console=self.console,
-            )
-            self.task_id = self.progress.add_task(
-                "pin", total=max(1, total), completed=done, label=label or "search"
-            )
-            self.progress.start()
+        def _render(self) -> Panel:
+            s = self._state
+            total = max(1, s["total"])
+            pct = min(1.0, s["done"] / total)
+            filled = int(BAR_WIDTH * pct)
+            bar = Text.assemble(("█" * filled, "yellow"),
+                                ("░" * (BAR_WIDTH - filled), "dim"),
+                                f"  {pct * 100:5.1f}%")
+            grid = Table.grid(padding=(0, 2))
+            grid.add_column(style="cyan", no_wrap=True)
+            grid.add_column(style="bold", no_wrap=True)
+            grid.add_column(style="cyan", no_wrap=True)
+            grid.add_column(style="bold", no_wrap=True)
+            rate = f"{s['rate']:.2f} s/try" if s["rate"] else "-"
+            grid.add_row("Attempts", str(s["done"]), "Elapsed", format_duration(s["elapsed"]))
+            grid.add_row("Rate", rate, "Current PIN", s["pin"])
+            grid.add_row("ETA", format_duration(s["eta"]), "Phase",
+                         s["label"].replace("Phase ", ""))
+            body = Group(Text(s["label"], style="bold yellow"), bar, Text(""), grid)
+            return Panel(body, title="Search", title_align="left", border_style="yellow",
+                         width=self.width, box=rich_box.ROUNDED)
 
-        def progress_update(self, done: int, total: int, label: str,
-                            pin: str, eta: float) -> None:
-            if self.progress is not None and self.task_id is not None:
-                self.progress.update(
-                    self.task_id, completed=done, total=max(1, total),
-                    label=f"{label} | {pin} | ETA {format_duration(eta)}"
-                )
+        def progress_start(self, total: int, done: int = 0, label: str = "") -> None:
+            self._state = {"total": total, "done": done, "label": label or "search",
+                           "pin": "-", "elapsed": 0.0, "rate": 0.0, "eta": 0.0}
+            self._live = Live(self._render(), console=self.console,
+                              refresh_per_second=4, transient=False)
+            self._live.start()
+
+        def progress_update(self, done: int, total: int, label: str, pin: str, eta: float,
+                            elapsed: float = 0.0, rate: float = 0.0) -> None:
+            self._state.update(total=total, done=done, label=label, pin=pin,
+                               eta=eta, elapsed=elapsed, rate=rate)
+            if self._live is not None:
+                self._live.update(self._render())
 
         def progress_stop(self) -> None:
-            if self.progress is not None:
-                self.progress.stop()
-                self.progress = None
+            if self._live is not None:
+                self._live.stop()
+                self._live = None
+                self.console.line()
+
+        def success(self, info: SuccessInfo) -> None:
+            heading = Text(f"{self.symbol('success')} P I N   F O U N D",
+                           style="bold bright_green", justify="center")
+            big = Text("\n".join(big_pin_lines(info.pin, True)),
+                       style="bold bright_green", justify="center")
+            grid = Table.grid(padding=(0, 2))
+            grid.add_column(style="cyan", no_wrap=True)
+            grid.add_column(style="bold")
+            for label, value in success_stats(info):
+                grid.add_row(label, value)
+            body = Group(heading, Text(""), big, Text(""), grid)
+            self.console.print(Panel(body, title="SUCCESS", title_align="center",
+                                     border_style="bright_green", width=self.width,
+                                     box=rich_box.DOUBLE))
 
         def ask(self, prompt: str, default: str = "", eof_raises: bool = False) -> str:
             try:
@@ -360,13 +540,14 @@ if HAS_RICH:
             return answer or default
 
 
-def make_ui(plain: bool = False) -> BaseUI:
-    """Return a RichUI when available, otherwise a stdlib-only PlainUI."""
-    if HAS_RICH and not plain:
-        return RichUI()
-    if plain:
-        return PlainUI()
-    return PlainUI()
+def make_ui(plain: bool = False, no_color: bool = False) -> PlainUI:
+    """Return a RichUI when rich and a UTF-8 terminal are available, else PlainUI."""
+    color = want_color(no_color)
+    unicode_ok = utf8_terminal()
+    if HAS_RICH and not plain and unicode_ok:
+        return RichUI(color=color)
+    return PlainUI(color=color, unicode_ok=unicode_ok)
+
 
 
 # ===== TRANSPORTS =====
@@ -1084,6 +1265,7 @@ class Session:
     found_pin: Optional[str] = None
     started_at: str = field(default_factory=now_iso)
     updated_at: str = field(default_factory=now_iso)
+    summary: Optional[dict[str, Any]] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable dict."""
@@ -1162,17 +1344,42 @@ def wait_for_reconnect(ui: BaseUI, watcher: UsbWatcher, session: Session,
         time.sleep(watcher.interval)
 
 
+@dataclass(frozen=True)
+class RunResult:
+    """Outcome of one search run."""
+
+    found: bool
+    pin: Optional[str]
+    attempts: int          # attempts made in this run
+    elapsed: float         # active seconds in this run (pauses excluded)
+    phase: str             # phase where the PIN was found (or where the run stopped)
+    transport_errors: int
+
+
 def run_search(ui: BaseUI, transport: Transport, session: Session,
                args: argparse.Namespace, state_path: Path, log_path: Path,
                watcher: Optional[UsbWatcher] = None,
                reconnect: Optional[Callable[[], Optional[Transport]]] = None,
-               ) -> tuple[bool, Optional[str], int]:
+               ) -> RunResult:
     """Execute dictionary then exhaustive phases, checkpointing every attempt.
 
     When ``watcher`` and ``reconnect`` are given, a cable loss pauses the run
     (state saved) and a re-plug resumes it with a freshly selected transport.
-    Returns ``(found, pin, attempts_this_run)``; Ctrl+C saves state and raises
-    KeyboardInterrupt. The transport that is active at exit is always closed.
+    Pause time is excluded from the elapsed figure. Ctrl+C saves state and
+    raises KeyboardInterrupt. The transport active at exit is always closed.
+
+    Args:
+        ui: Output front end (rich or plain).
+        transport: Delivery channel to start with.
+        session: Checkpoint object; mutated and saved after every attempt.
+        args: Parsed CLI arguments (``max_attempts`` is honoured).
+        state_path: Where the checkpoint is written.
+        log_path: JSONL file that receives one record per attempt.
+        watcher: Optional cable watcher used for pause/resume.
+        reconnect: Callable that returns a ready transport after a re-plug.
+
+    Returns:
+        A RunResult describing the outcome of this run.
     """
     dictionary = dictionary_pins(session.pin_length)
     dict_set = set(dictionary)
@@ -1180,7 +1387,27 @@ def run_search(ui: BaseUI, transport: Transport, session: Session,
     total = len(dictionary) + exhaustive_total
     start_attempts = session.attempts
     ema = max(0.05, session.delay + 0.4)
-    errors = 0
+    errors = 0              # consecutive transport errors (drives backoff)
+    transport_errors = 0    # all transport errors in this run
+    paused = 0.0
+    started = time.monotonic()
+
+    def active_seconds() -> float:
+        return max(0.0, time.monotonic() - started - paused)
+
+    def run_attempts() -> int:
+        return session.attempts - start_attempts
+
+    def avg_seconds() -> float:
+        return active_seconds() / run_attempts() if run_attempts() else 0.0
+
+    def resume(current: Transport) -> Transport:
+        nonlocal paused
+        current.close()
+        paused_from = time.monotonic()
+        fresh = wait_for_reconnect(ui, watcher, session, state_path, reconnect)
+        paused += time.monotonic() - paused_from
+        return fresh
 
     ui.progress_start(total, session.attempts, "Phase A · dictionary")
     try:
@@ -1205,14 +1432,13 @@ def run_search(ui: BaseUI, transport: Transport, session: Session,
             else:
                 break
 
-            if args.max_attempts and session.attempts - start_attempts >= args.max_attempts:
+            if args.max_attempts and run_attempts() >= args.max_attempts:
                 break
 
             watching = (watcher is not None and reconnect is not None
                         and transport.mode in CABLE_MODES)
             if watching and not watcher.present_now():
-                transport.close()
-                transport = wait_for_reconnect(ui, watcher, session, state_path, reconnect)
+                transport = resume(transport)
                 errors = 0
                 continue
 
@@ -1221,18 +1447,18 @@ def run_search(ui: BaseUI, transport: Transport, session: Session,
 
             if outcome == "ERROR":
                 if watching and not watcher.present_now():
-                    transport.close()
-                    transport = wait_for_reconnect(ui, watcher, session, state_path,
-                                                   reconnect)
+                    transport = resume(transport)
                     errors = 0
                     continue
                 errors += 1
+                transport_errors += 1
                 ui.say(f"Transport error: {detail}", "warn")
                 if errors >= ADB_RETRIES:
                     session.save(state_path)
                     ui.say("Too many consecutive errors. State saved — re-run to resume.",
                            "failure")
-                    return False, None, session.attempts - start_attempts
+                    return RunResult(False, None, run_attempts(), active_seconds(),
+                                     session.phase, transport_errors)
                 time.sleep(ADB_BACKOFF * errors)
                 continue
             errors = 0
@@ -1260,20 +1486,27 @@ def run_search(ui: BaseUI, transport: Transport, session: Session,
             session.save(state_path)
 
             if outcome == "SUCCESS":
+                found_phase = session.phase
                 session.found_pin = pin
                 session.phase = "done"
                 session.save(state_path)
-                ui.progress_update(session.attempts, total, label, pin, 0.0)
-                return True, pin, session.attempts - start_attempts
+                ui.progress_update(session.attempts, total, label, pin, 0.0,
+                                   active_seconds(), avg_seconds())
+                return RunResult(True, pin, run_attempts(), active_seconds(),
+                                 found_phase, transport_errors)
 
             session.consecutive_failures += 1
-            if session.consecutive_failures % LOCKOUT_WARN_EVERY == 0:
+            if session.attempts % MILESTONE_EVERY == 0:
+                ui.milestone(session.attempts, label)
+            if (session.consecutive_failures % LOCKOUT_WARN_EVERY == 0
+                    and transport.mode != "dry-run"):
                 ui.say(f"{session.consecutive_failures} misses in a row — Android may "
                        "now enforce a cooldown. Increase --delay or wait a few minutes.",
                        "warn")
             ema = 0.75 * ema + 0.25 * (latency + session.delay)
             remaining = max(0, total - session.attempts)
-            ui.progress_update(session.attempts, total, label, pin, ema * remaining)
+            ui.progress_update(session.attempts, total, label, pin, ema * remaining,
+                               active_seconds(), avg_seconds())
             if session.delay > 0 and transport.mode != "dry-run":
                 time.sleep(session.delay)
     except KeyboardInterrupt:
@@ -1283,7 +1516,8 @@ def run_search(ui: BaseUI, transport: Transport, session: Session,
         ui.progress_stop()
         transport.close()
 
-    return False, None, session.attempts - start_attempts
+    return RunResult(False, None, run_attempts(), active_seconds(),
+                     session.phase, transport_errors)
 
 
 # ===== CLI =====
@@ -1335,6 +1569,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Seconds between cable polls (debounced).")
     parser.add_argument("--no-watch", action="store_true",
                         help="Disable the cable watcher: no auto-pause or auto-resume.")
+    parser.add_argument("--no-color", action="store_true",
+                        help="Disable colors (the NO_COLOR variable has the same effect).")
+    parser.add_argument("--self-test", action="store_true",
+                        help="Verify the installation (8 checks) and exit.")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {VERSION}")
     return parser
 
@@ -1435,32 +1673,104 @@ def run_dry(args: argparse.Namespace, ui: BaseUI) -> int:
                       DRY_LOG_FILE, None, None)
 
 
+def session_seconds(session: Session, fallback: float) -> float:
+    """Return seconds since the session started, or ``fallback`` if unknown."""
+    try:
+        started = datetime.strptime(session.started_at, "%Y-%m-%dT%H:%M:%S%z")
+    except ValueError:
+        return fallback
+    return max(fallback, (datetime.now(timezone.utc) - started).total_seconds())
+
+
+def build_session_summary(session: Session, info: SuccessInfo) -> dict[str, Any]:
+    """Build the Session Summary saved to state and printed after success."""
+    total = session_seconds(session, info.elapsed)
+    return {
+        "timestamp": now_iso(),
+        "mode": session.mode,
+        "digit_length": session.pin_length,
+        "found_pin": info.pin,
+        "phase": info.phase,
+        "attempts": session.attempts,
+        "duration": format_duration(total),
+        "duration_seconds": round(total, 1),
+    }
+
+
+def celebrate(ui: BaseUI) -> None:
+    """Sound cue: terminal bell, plus a notification when termux-api exists.
+
+    Both steps are best-effort. Failure never affects the result.
+    """
+    try:
+        sys.stdout.write("\a")
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        pass
+    if shutil.which("termux-notification") is not None:
+        try:
+            subprocess.run(["termux-notification", "--title", "PIN FOUND",
+                            "--content", "Check the terminal for the result"],
+                           capture_output=True, timeout=PROBE_TIMEOUT, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def release_wake_lock() -> None:
+    """Release the Termux wake lock if it is held. Never fails."""
+    if shutil.which("termux-wake-unlock") is None:
+        return
+    try:
+        subprocess.run(["termux-wake-unlock"], capture_output=True,
+                       timeout=PROBE_TIMEOUT, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def finish_run(ui: BaseUI, transport: Transport, session: Session,
                args: argparse.Namespace, state_path: Path, log_path: Path,
                watcher: Optional[UsbWatcher],
                reconnect: Optional[Callable[[], Optional[Transport]]]) -> int:
-    """Run the search and print the summary; return the process exit code."""
-    started = time.monotonic()
+    """Run the search, then show the success screen or the run summary.
+
+    Returns:
+        0 when the PIN was found, 1 when it was not, 130 on Ctrl+C.
+    """
     try:
-        found, pin, count = run_search(ui, transport, session, args, state_path,
-                                       log_path, watcher, reconnect)
+        result = run_search(ui, transport, session, args, state_path, log_path,
+                            watcher, reconnect)
     except KeyboardInterrupt:
         ui.say(f"Interrupted — progress saved to {state_path}. "
                "Just run ./run.sh again to resume.", "warn")
         return 130
-    ui.summary(found, pin, [
-        ("Mode", session.mode),
-        ("PIN length", f"{session.pin_length} digits"),
-        ("Strategy", session.strategy),
-        ("Attempts this run", str(count)),
-        ("Total attempts", str(session.attempts)),
-        ("Elapsed", format_duration(time.monotonic() - started)),
-        ("State", str(state_path)),
-        ("Log", str(log_path)),
-    ])
-    if found:
-        ui.say("Delete ./state and ./logs when done — they contain your PINs.", "success")
-    return 0 if found else 1
+
+    if not result.found:
+        ui.summary(False, None, [
+            ("Mode", session.mode),
+            ("PIN length", f"{session.pin_length} digits"),
+            ("Strategy", session.strategy),
+            ("Attempts this run", str(result.attempts)),
+            ("Total attempts", str(session.attempts)),
+            ("Elapsed (this run)", format_duration(result.elapsed)),
+            ("State", str(state_path)),
+            ("Log", str(log_path)),
+        ])
+        return 1
+
+    info = SuccessInfo(
+        pin=result.pin or "", mode=session.mode, pin_length=session.pin_length,
+        attempts=session.attempts, run_attempts=result.attempts,
+        elapsed=result.elapsed, phase=result.phase,
+        transport_errors=result.transport_errors,
+    )
+    session.summary = build_session_summary(session, info)
+    session.save(state_path)
+    ui.success(info)
+    ui.panel("SESSION SUMMARY", [f"{k}: {v}" for k, v in summary_rows(session.summary)],
+             "success")
+    celebrate(ui)
+    ui.say("Delete ./state and ./logs when done — they contain your PINs.", "warn")
+    return 0
 
 
 def run_live(args: argparse.Namespace, ui: BaseUI) -> int:
@@ -1494,6 +1804,7 @@ def run_live(args: argparse.Namespace, ui: BaseUI) -> int:
                     if initial_forced == "manual" and forced is None else "")
 
     choice = choose_transport(args, ui, active_watcher, initial_forced, timeout_note)
+    last_error = ""
     while choice.transport is None:
         if not watch_on:
             ui.panel("CANNOT START MODE", [
@@ -1502,7 +1813,9 @@ def run_live(args: argparse.Namespace, ui: BaseUI) -> int:
                 "Or force software-only mode: python pincracker.py --mode manual",
             ], "failure")
             return 1
-        ui.say(f"{choice.mode} not ready: {choice.error}. Retrying...", "warn")
+        if choice.error != last_error:  # print each new reason once, not every poll
+            ui.say(f"{choice.mode} not ready: {choice.error.rstrip('.')}. Retrying...", "warn")
+            last_error = choice.error
         time.sleep(watcher.interval)
         choice = choose_transport(args, ui, active_watcher, forced, timeout_note)
     show_decision(ui, choice, "AUTO-DETECT DECISION")
@@ -1567,13 +1880,222 @@ def print_diagnose(args: argparse.Namespace, ui: BaseUI) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class CheckResult:
+    """Outcome of one self-test check."""
+
+    name: str
+    status: str   # "PASS", "WARN" or "FAIL"
+    reason: str
+    fix: str = ""
+
+
+SELF_TEST_INFO = SuccessInfo(pin="2580", mode="self-test", pin_length=4, attempts=42,
+                             run_attempts=42, elapsed=3.0, phase="dictionary",
+                             transport_errors=0)
+
+
+def _check_python() -> CheckResult:
+    """Python must be 3.11 or newer."""
+    found = ".".join(str(v) for v in sys.version_info[:3])
+    if sys.version_info >= (3, 11):
+        return CheckResult("Python >= 3.11", "PASS", f"Python {found}")
+    return CheckResult("Python >= 3.11", "FAIL", f"Python {found} is too old",
+                       "pkg install -y python")
+
+
+def _check_imports() -> CheckResult:
+    """The UI must render with rich when present, and with the stdlib always."""
+    name = "Imports (rich or stdlib fallback)"
+    sink = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(sink):
+            PlainUI(color=False, unicode_ok=False).success(SELF_TEST_INFO)
+            if HAS_RICH:
+                RichUI(color=False).success(SELF_TEST_INFO)
+    except Exception as exc:  # any rendering error is a real failure
+        return CheckResult(name, "FAIL", f"rendering failed: {exc}", "./install.sh")
+    detail = "rich importable; rich and plain UIs render" if HAS_RICH \
+        else "rich missing; stdlib plain UI renders"
+    return CheckResult(name, "PASS", detail)
+
+
+def _check_adb() -> CheckResult:
+    """adb is only needed for Mode A, so a missing adb is a warning."""
+    name = "adb binary"
+    if shutil.which("adb") is None:
+        return CheckResult(name, "WARN", "adb not found (needed only for Mode A)",
+                           "pkg install -y android-tools")
+    try:
+        proc = subprocess.run(["adb", "version"], capture_output=True, text=True,
+                              timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return CheckResult(name, "WARN", f"adb version failed: {exc}",
+                           "pkg install -y android-tools")
+    first = proc.stdout.splitlines()[0] if proc.stdout.strip() else "no output"
+    if proc.returncode == 0:
+        return CheckResult(name, "PASS", first)
+    return CheckResult(name, "WARN", "adb version returned an error",
+                       "pkg install -y android-tools")
+
+
+def _check_dirs() -> CheckResult:
+    """state/ and logs/ must exist and be writable."""
+    name = "state/ and logs/ writable"
+    try:
+        for folder in (STATE_DIR, LOGS_DIR):
+            folder.mkdir(parents=True, exist_ok=True)
+            probe = folder / ".write-test"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+    except OSError as exc:
+        return CheckResult(name, "FAIL", str(exc), f"mkdir -p {STATE_DIR} {LOGS_DIR}")
+    return CheckResult(name, "PASS", "state/ and logs/ exist and accept writes")
+
+
+def _check_requirements() -> CheckResult:
+    """Every package listed in requirements.txt must import."""
+    name = "requirements.txt packages"
+    req = BASE_DIR / "requirements.txt"
+    if not req.is_file():
+        return CheckResult(name, "FAIL", "requirements.txt not found",
+                           "git pull   (or re-clone the repository)")
+    module_for = {"rich": "rich", "pyserial": "serial"}
+    names: list[str] = []
+    for raw in req.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            names.append(re.split(r"[<>=!~\[; ]", line, maxsplit=1)[0].lower())
+    missing = [pkg for pkg in names
+               if importlib.util.find_spec(module_for.get(pkg, pkg.replace("-", "_")))
+               is None]
+    if missing:  # both packages have fallbacks, so this is a warning only
+        return CheckResult(name, "WARN", f"not importable: {', '.join(missing)}",
+                           "pip install -r requirements.txt")
+    return CheckResult(name, "PASS", f"{len(names)} package(s) importable")
+
+
+def _check_dry_run() -> CheckResult:
+    """A complete simulated run must finish without exceptions."""
+    name = "Dry-run simulation"
+    tmp = Path(tempfile.mkdtemp(prefix="pincracker-selftest-"))
+    try:
+        args = build_parser().parse_args(["--dry-run", "--strategy", "dictionary",
+                                          "--delay", "0"])
+        target = dictionary_pins(4)[5]
+        session = Session(pin_length=4, strategy="dictionary", delay=0.0, mode="dry-run")
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = run_search(PlainUI(color=False, unicode_ok=False), DryRunTransport(target),
+                                session, args, tmp / "state.json", tmp / "attempts.jsonl")
+        if not result.found or result.pin != target:
+            return CheckResult(name, "FAIL", "simulated run did not find the target PIN",
+                               "python pincracker.py --dry-run --dry-run-pin 2580")
+        lines = (tmp / "attempts.jsonl").read_text(encoding="utf-8").splitlines()
+        if len(lines) != result.attempts:
+            return CheckResult(name, "FAIL", "attempt log and attempt count disagree",
+                               "python pincracker.py --dry-run")
+        return CheckResult(name, "PASS",
+                           f"{result.attempts} simulated attempts, PIN {result.pin} found")
+    except Exception as exc:  # any exception is a real failure
+        return CheckResult(name, "FAIL", f"exception: {exc}",
+                           "python pincracker.py --dry-run")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _check_state() -> CheckResult:
+    """A session must be written and re-read with identical content."""
+    name = "State save and re-read"
+    tmp = Path(tempfile.mkdtemp(prefix="pincracker-state-"))
+    try:
+        path = tmp / "session.json"
+        original = Session(pin_length=6, strategy="full", delay=1.2, mode="adb",
+                           attempts=42, phase="exhaustive", phase_index=7)
+        original.save(path)
+        loaded = Session.load(path)
+        if loaded is None or (loaded.attempts, loaded.pin_length, loaded.phase_index) \
+                != (42, 6, 7):
+            return CheckResult(name, "FAIL", "session did not round-trip intact",
+                               "rm -f state/session.json")
+        return CheckResult(name, "PASS", "session written, re-read, and verified")
+    except (OSError, ValueError) as exc:
+        return CheckResult(name, "FAIL", str(exc), "rm -f state/session.json")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _check_ctrl_c() -> CheckResult:
+    """SIGINT must raise KeyboardInterrupt so the engine can save state."""
+    name = "Ctrl-C (SIGINT) handler"
+    if signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        return CheckResult(name, "FAIL", "SIGINT handler was replaced by something else",
+                           "python pincracker.py --self-test")
+    try:
+        signal.raise_signal(signal.SIGINT)
+        time.sleep(0.05)
+    except KeyboardInterrupt:
+        return CheckResult(name, "PASS", "SIGINT raises KeyboardInterrupt; state is saved")
+    return CheckResult(name, "FAIL", "SIGINT did not raise KeyboardInterrupt",
+                       "python pincracker.py --self-test")
+
+
+SELF_TESTS: tuple[tuple[str, Callable[[], CheckResult]], ...] = (
+    ("Python >= 3.11", _check_python),
+    ("Imports (rich or stdlib fallback)", _check_imports),
+    ("adb binary", _check_adb),
+    ("state/ and logs/ writable", _check_dirs),
+    ("requirements.txt packages", _check_requirements),
+    ("Dry-run simulation", _check_dry_run),
+    ("State save and re-read", _check_state),
+    ("Ctrl-C (SIGINT) handler", _check_ctrl_c),
+)
+
+
+def run_self_test(args: argparse.Namespace) -> int:
+    """Run the eight installation checks and report PASS / WARN / FAIL.
+
+    Returns:
+        0 when no check failed (warnings are allowed), 1 otherwise.
+    """
+    ui = PlainUI(color=want_color(args.no_color), unicode_ok=utf8_terminal())
+    ui.box("SELF-TEST", [f"{APP_NAME} v{VERSION}", f"{len(SELF_TESTS)} checks"], "info",
+           width=44, center=True)
+    status_style = {"PASS": "success", "WARN": "warn", "FAIL": "failure"}
+    status_sym = {"PASS": "success", "WARN": "warn", "FAIL": "failure"}
+    failures = 0
+    for name, check in SELF_TESTS:
+        try:
+            result = check()
+        except Exception as exc:  # a crashing check is reported, never raised
+            result = CheckResult(name, "FAIL", f"unexpected error: {exc}",
+                                 "python pincracker.py --self-test")
+        style = status_style[result.status]
+        print(ui.paint(f"{ui.symbol(status_sym[result.status])} {result.status:<4}  "
+                       f"{result.name}", style))
+        print(f"       {result.reason}")
+        if result.status == "FAIL":
+            failures += 1
+            print(ui.paint(f"       Fix: {result.fix}", "failure"))
+    print()
+    if failures:
+        ui.say(f"{failures} check(s) failed. Fix the items above, then run "
+               "./run.sh --self-test", "failure")
+        return 1
+    ui.say("All checks passed. PinCracker-Termux is ready.", "success")
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
-    """Entry point: watch for a cable, auto-select mode, ask PIN length, search."""
+    """Entry point: self-test, diagnose, dry-run, or a live watched run."""
     args = build_parser().parse_args(argv)
+    with contextlib.suppress(AttributeError, ValueError):
+        sys.stdout.reconfigure(errors="replace")  # never crash on odd glyphs
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if args.self_test:
+        return run_self_test(args)
 
-    ui = make_ui(args.plain)
+    ui = make_ui(args.plain, args.no_color)
     ui.banner()
     if not HAS_RICH and not args.plain:
         ui.say("rich is not installed — using plain-text mode (everything still works).",
@@ -1587,6 +2109,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except KeyboardInterrupt:  # Ctrl+C during cable wait, probes, or prompts
         ui.say("Interrupted — nothing lost. Run ./run.sh again to resume.", "warn")
         return 130
+    finally:
+        if not args.dry_run:
+            release_wake_lock()
 
 
 if __name__ == "__main__":
