@@ -27,7 +27,7 @@ import sys
 import tempfile
 import textwrap
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -389,6 +389,29 @@ class PlainUI:
 
     def progress_stop(self) -> None:
         """Nothing to tear down in plain mode."""
+
+    def rule(self, text: str) -> None:
+        """Print a centred section rule no wider than MAX_WIDTH."""
+        print(self.paint(f"--- {text} ".ljust(MAX_WIDTH, "-")[:MAX_WIDTH], "cyan"))
+
+    def clear(self) -> None:
+        """Separate screens with blank lines (no escape codes, safe for logs)."""
+        print("\n")
+
+    def icon(self, name: str) -> str:
+        """Return a title prefix; emoji are skipped to keep column widths exact."""
+        return ""
+
+    def wait_frame(self, title: str, lines: list[str], frame: int) -> None:
+        """Show the connection-wait panel; reprints only when its text changes."""
+        key = (title, tuple(lines))
+        if getattr(self, "_last_wait", None) != key:
+            self._last_wait = key
+            self.panel(title, lines, "info")
+
+    def wait_end(self) -> None:
+        """Forget the last wait frame so the next wait starts fresh."""
+        self._last_wait = None
 
     def milestone(self, attempts: int, label: str) -> None:
         """Print the small success-lite confirmation line."""
@@ -1531,12 +1554,20 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="For personal use on your own Android devices only.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("--mode", choices=MODES, default="auto",
-                        help="Operating mode; auto detects the best channel.")
+    parser.add_argument("--mode", choices=MODES, default=None,
+                        help="Operating mode (default auto). Giving it skips the wizard.")
     parser.add_argument("--diagnose", action="store_true",
                         help="Probe ADB / Bluetooth / serial and print a table, then exit.")
     parser.add_argument("--length", type=int, choices=LENGTHS, default=None,
-                        help="Target PIN length; skips the length question.")
+                        help="Target PIN length; giving it skips the wizard.")
+    parser.add_argument("--resume", action="store_true",
+                        help="Continue the wizard from the screen where it was stopped.")
+    parser.add_argument("--no-resume", action="store_true",
+                        help="Ignore saved wizard progress and the saved search.")
+    parser.add_argument("--state-path", default=None,
+                        help="Session state file (default: state/session.json).")
+    parser.add_argument("--log-path", default=None,
+                        help="Attempt log file (default: logs/attempts.jsonl).")
     parser.add_argument("--delay", type=float, default=None,
                         help="Seconds between attempts.")
     parser.add_argument("--strategy", choices=("full", "dictionary"), default=None,
@@ -1773,9 +1804,494 @@ def finish_run(ui: BaseUI, transport: Transport, session: Session,
     return 0
 
 
+# ===== SCREENS =====
+
+SCREENS: tuple[str, ...] = ("welcome", "mode", "wait", "digits", "confirm", "run", "result")
+# Where "b" takes the user from each screen. Welcome has nothing before it.
+BACK_TARGETS: dict[str, str] = {
+    "welcome": "welcome", "mode": "welcome", "wait": "mode", "digits": "wait",
+    "confirm": "digits", "run": "confirm", "result": "result",
+}
+BACK_WORDS: tuple[str, ...] = ("b", "back")
+FOOTER = "Ctrl+C to quit · b to go back"
+CONNECT_HINT_AFTER = 30.0     # seconds before the "check your OTG cable" hint appears
+WAIT_TICK = 0.25              # animation frame interval on the connection screen
+WIZARD_FILE = "wizard.json"   # saved next to the state file
+
+MODE_MENU: tuple[tuple[str, str, str], ...] = (
+    ("auto", "Auto-Detect", "recommended: probe ADB, Bluetooth, USB-HID"),
+    ("adb", "ADB", "USB Debugging is ON on the target"),
+    ("ble-hid", "BLE-HID", "Bluetooth keyboard emulation"),
+    ("usb-hid", "USB-HID", "Pico/Arduino as USB keyboard, no target setup"),
+    ("manual", "Manual", "no hardware; you type each candidate"),
+)
+WELCOME_ART: tuple[str, ...] = (
+    r"  ____  _       ____                _",
+    r" |  _ \(_)_ __ / ___|_ __ __ _  ___| | _____ _ __",
+    r" | |_) | | '_ \| |   | '__/ _` |/ __| |/ / _ \ '__|",
+    r" |  __/| | | | | |___| | | (_| | (__|   <  __/ |",
+    r" |_|   |_|_| |_|\____|_|  \__,_|\___|_|\_\___|_|",
+)
+WHAT_IT_DOES: tuple[str, ...] = (
+    "Finds the PIN of your own locked phone over OTG.",
+    "Tries common PINs first, then every combination.",
+    "Saves progress after each try, so you can resume.",
+)
+
+
+class BackRequested(Exception):
+    """Raised by an input helper when the user types ``b`` or ``back``."""
+
+
+@dataclass
+class WizardChoices:
+    """Every decision made so far. Kept across back-navigation and saved to disk."""
+
+    mode: str = "auto"
+    length: int = DEFAULT_LENGTH
+    connected_mode: str = ""
+    device: str = ""
+    reason: str = ""
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WizardChoices":
+        """Rebuild choices from saved JSON, falling back to defaults for bad values."""
+        mode = str(data.get("mode", "auto"))
+        length = data.get("length", DEFAULT_LENGTH)
+        return cls(
+            mode=mode if mode in MODES else "auto",
+            length=length if length in LENGTHS else DEFAULT_LENGTH,
+            connected_mode=str(data.get("connected_mode", "")),
+            device=str(data.get("device", "")),
+            reason=str(data.get("reason", "")),
+        )
+
+
+def parse_mode_choice(raw: str) -> Optional[str]:
+    """Map a menu number from 1 to 5 to its mode name; None when invalid."""
+    text = raw.strip()
+    if text.isdigit() and 1 <= int(text) <= len(MODE_MENU):
+        return MODE_MENU[int(text) - 1][0]
+    return None
+
+
+def parse_length_choice(raw: str) -> Optional[int]:
+    """Return 4, 6 or 8 for valid input; None for anything else."""
+    text = raw.strip()
+    if text.isdigit() and int(text) in LENGTHS:
+        return int(text)
+    return None
+
+
+def parse_yes_no(raw: str) -> Optional[bool]:
+    """Return True for y/yes, False for n/no; None for anything else."""
+    text = raw.strip().lower()
+    if text in ("y", "yes"):
+        return True
+    if text in ("n", "no"):
+        return False
+    return None
+
+
+def menu_default(mode: str) -> str:
+    """Return the menu number (as text) of ``mode``."""
+    for index, (name, _, _) in enumerate(MODE_MENU, 1):
+        if name == mode:
+            return str(index)
+    return "1"
+
+
+def wizard_file(state_path: Path) -> Path:
+    """Return where wizard progress is saved for a given state file."""
+    return state_path.with_name(WIZARD_FILE)
+
+
+def load_wizard_progress(state_path: Path) -> Optional[tuple[str, WizardChoices]]:
+    """Load the saved wizard screen and choices; None when absent or unusable."""
+    path = wizard_file(state_path)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        screen = str(data["screen"])
+        if screen not in SCREENS[:5]:   # "run" and "result" are never resumed
+            return None
+        return screen, WizardChoices.from_dict(data.get("choices", {}))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_wizard_progress(state_path: Path, screen: str, choices: WizardChoices) -> None:
+    """Write the current screen and choices so a re-run lands on the same screen."""
+    path = wizard_file(state_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"screen": screen, "choices": asdict(choices), "saved_at": now_iso()}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def clear_wizard_progress(state_path: Path) -> None:
+    """Delete the saved wizard progress once a run has finished."""
+    with contextlib.suppress(OSError):
+        wizard_file(state_path).unlink()
+
+
+class Wizard:
+    """Screen-by-screen driver for the guided flow.
+
+    Each screen is one method that returns the name of the next screen, or
+    None to finish. ``interactive=False`` skips every prompt and uses the
+    values already in ``choices`` (this is what the CLI flags do).
+    """
+
+    def __init__(self, ui: BaseUI, args: argparse.Namespace, state_path: Path,
+                 log_path: Path, *, interactive: bool, choices: WizardChoices,
+                 start: str = "welcome",
+                 reader: Optional[Callable[[str], str]] = None,
+                 connector: Optional[Callable[[str], Choice]] = None,
+                 runner: Optional[Callable[["Wizard"], int]] = None) -> None:
+        """Create a wizard positioned at ``start``.
+
+        Args:
+            ui: Output front end (rich or plain).
+            args: Parsed CLI arguments.
+            state_path: Session state file; wizard progress is saved beside it.
+            log_path: Attempt log file passed to the search.
+            interactive: False to run without any prompts.
+            choices: Starting values; shown as defaults and kept on "b".
+            start: Screen to begin on.
+            reader: Function that shows a prompt and returns the typed text.
+            connector: Function that returns a ready Choice for a mode.
+            runner: Function that runs the search stage and returns an exit code.
+        """
+        self.ui = ui
+        self.args = args
+        self.state_path = state_path
+        self.log_path = log_path
+        self.interactive = interactive
+        self.choices = choices
+        self.screen = start
+        self.visited: list[str] = []
+        self.exit_code = 0
+        self.paused = False
+        self.transport: Optional[Transport] = None
+        self.reader = reader or (lambda prompt: ui.ask(prompt, "", eof_raises=True))
+        self.connector = connector or self.connect
+        self.runner = runner or run_search_stage
+        self.watcher = UsbWatcher(args.watch_interval, args.adb_path)
+        self.handlers: dict[str, Callable[[], Optional[str]]] = {
+            "welcome": self.screen_welcome, "mode": self.screen_mode,
+            "wait": self.screen_wait, "digits": self.screen_digits,
+            "confirm": self.screen_confirm, "run": self.screen_run,
+            "result": self.screen_result,
+        }
+
+    # ----- input helpers -------------------------------------------------
+
+    def _prompt(self, prompt: str) -> str:
+        """Show the footer and read one line, lower-cased and stripped."""
+        self.ui.say(FOOTER, "info")
+        return self.reader(prompt).strip().lower()
+
+    def press_enter(self, prompt: str, allow_back: bool = True) -> None:
+        """Wait for ENTER; ``b`` goes back when allowed, anything else re-prompts."""
+        while True:
+            raw = self._prompt(f"{prompt}: ")
+            if raw in BACK_WORDS and allow_back:
+                raise BackRequested()
+            if raw == "":
+                return
+            hint = ", b to go back" if allow_back else ""
+            self.ui.say(f"Press ENTER to continue{hint}.", "warn")
+
+    def ask_valid(self, prompt: str, default: str, parse: Callable[[str], Any],
+                  hint: str) -> Any:
+        """Ask until the answer parses; ENTER takes ``default``; ``b`` goes back."""
+        while True:
+            raw = self._prompt(prompt)
+            if raw in BACK_WORDS:
+                raise BackRequested()
+            value = parse(raw or default)
+            if value is not None:
+                return value
+            self.ui.say(f"'{clip(raw, 20)}' is not valid. {hint}", "warn")
+
+    # ----- screens -------------------------------------------------------
+
+    def screen_welcome(self) -> Optional[str]:
+        """Screen 1: banner, what the tool does, press ENTER to begin."""
+        if not self.interactive:
+            return "mode"
+        self.ui.panel(f"{self.ui.icon('config')}WELCOME",
+                      [*WELCOME_ART, "", f"Version {VERSION}",
+                       "Numeric PIN recovery via OTG - Termux"], "info")
+        self.ui.panel("WHAT THIS TOOL DOES", list(WHAT_IT_DOES), "cyan")
+        self.press_enter("Press ENTER to continue", allow_back=False)
+        return "mode"
+
+    def screen_mode(self) -> Optional[str]:
+        """Screen 2: numbered mode menu. The current mode is the default."""
+        self.release_transport()
+        if not self.interactive:
+            return "wait"
+        lines: list[str] = []
+        for index, (mode, name, desc) in enumerate(MODE_MENU, 1):
+            marker = ">" if mode == self.choices.mode else " "
+            lines.append(f"{marker} [{index}] {name}")
+            lines.append(f"        {desc}")
+        self.ui.panel(f"{self.ui.icon('config')}SELECT MODE", lines, "mode")
+        self.choices.mode = self.ask_valid(
+            "Enter your choice [1-5] (ENTER = current): ", menu_default(self.choices.mode),
+            parse_mode_choice, "Type a number from 1 to 5.")
+        self.choices.connected_mode = ""
+        return "wait"
+
+    def screen_wait(self) -> Optional[str]:
+        """Screen 3: wait for the device, verify it, then show the green confirmation."""
+        self.release_transport()
+        mode = self.choices.mode
+        if mode == "auto":
+            if self.interactive:
+                self.ui.say("Looking for the target on the OTG cable...", "progress")
+        else:
+            self.render_hardware_instructions(mode)
+            if self.interactive:
+                self.press_enter("Hardware attached? Press ENTER to verify")
+        last_error = ""
+        while True:
+            choice = self.connector(mode)
+            if choice.transport is not None:
+                break
+            error = choice.error.rstrip(".") or "not ready"
+            if error != last_error:
+                self.ui.say(f"Not ready: {error}.", "warn")
+                last_error = error
+            if self.interactive:
+                self.press_enter("Press ENTER to retry (b to go back)")
+            else:
+                time.sleep(self.watcher.interval)
+        self.transport = choice.transport
+        self.choices.connected_mode = choice.mode
+        self.choices.device = (describe_device(sorted(choice.devices)[0])
+                               if choice.devices else "target (not on watcher)")
+        self.choices.reason = choice.reason
+        if self.interactive:
+            self.ui.panel(f"{self.ui.icon('connect')}CONNECTED", [
+                f"Device: {self.choices.device}",
+                f"Mode:   {choice.mode}",
+                f"Why:    {choice.reason}",
+            ], "success")
+            self.press_enter("Press ENTER to continue")
+        return "digits"
+
+    def screen_digits(self) -> Optional[str]:
+        """Screen 4: choose the PIN length, with the search-space size for each."""
+        if not self.interactive:
+            return "confirm"
+        rows = [[str(n), f"{10 ** n:,}", format_duration(10 ** n * self.delay())]
+                for n in LENGTHS]
+        self.ui.table(f"{self.ui.icon('config')}PIN LENGTH",
+                      ["DIGITS", "COMBINATIONS", "FULL SEARCH"], rows)
+        current = self.choices.length
+        self.choices.length = self.ask_valid(
+            f"PIN length [4/6/8] (default {current}): ", str(current),
+            parse_length_choice, "Type 4, 6 or 8.")
+        return "confirm"
+
+    def screen_confirm(self) -> Optional[str]:
+        """Screen 5: summary of every choice, then ENTER starts the search."""
+        if not self.interactive:
+            return "run"
+        ch = self.choices
+        combos, estimate = self.expected_work()
+        self.ui.panel(f"{self.ui.icon('search')}READY TO START", [
+            f"Mode:              {ch.connected_mode or ch.mode}",
+            f"Device:            {ch.device or 'target'}",
+            f"PIN length:        {ch.length} digits",
+            f"Expected combos:   {combos:,}",
+            f"Est. runtime:      {format_duration(estimate)} "
+            f"at {self.delay():.1f} s/attempt",
+        ], "info")
+        start = self.ask_valid("Start the search? [Y/n]: ", "y", parse_yes_no,
+                               "Type y to start or n to change the mode.")
+        return "run" if start else "mode"
+
+    def screen_run(self) -> Optional[str]:
+        """Screen 6: the live search (rendered by the search engine)."""
+        self.ui.say(f"{self.ui.icon('search')}Starting - Phase A: Dictionary", "mode")
+        self.exit_code = self.runner(self)
+        if self.exit_code == 130:
+            self.paused = True
+        return "result"
+
+    def screen_result(self) -> Optional[str]:
+        """Screen 7: the result panel was printed by the search stage; nothing left."""
+        return None
+
+    # ----- helpers -------------------------------------------------------
+
+    def delay(self) -> float:
+        """Seconds per attempt for this run."""
+        return self.args.delay if self.args.delay is not None else DEFAULT_DELAY
+
+    def expected_work(self) -> tuple[int, float]:
+        """Return (candidate count, estimated seconds) for the chosen length."""
+        if self.args.strategy == "dictionary":
+            count = len(dictionary_pins(self.choices.length))
+        else:
+            count = 10 ** self.choices.length
+        return count, count * self.delay()
+
+    def release_transport(self) -> None:
+        """Close any open transport so the next screen starts clean."""
+        if self.transport is not None:
+            self.transport.close()
+            self.transport = None
+
+    def render_hardware_instructions(self, mode: str) -> None:
+        """Explain what the target needs for the chosen hardware mode."""
+        needs = {
+            "adb": "Target needs USB debugging ON and authorised.",
+            "usb-hid": "Pico firmware must be flashed and wired (see README).",
+            "ble-hid": "Target must be paired over Bluetooth.",
+            "manual": "No hardware needed; you type each candidate.",
+        }
+        self.ui.panel(f"{self.ui.icon('wait')}CONNECTION WAIT", [
+            "Connect the target to this phone with the OTG cable.",
+            f"Mode: {mode}",
+            needs.get(mode, ""),
+        ], "warn")
+
+    def connect(self, mode: str) -> Choice:
+        """Return a ready Choice for ``mode``; ``auto`` keeps polling until one is found."""
+        if mode != "auto":
+            return choose_transport(self.args, self.ui, self.watcher, mode,
+                                    "selected in the wizard")
+        return self.connect_auto()
+
+    def connect_auto(self) -> Choice:
+        """Poll the cable every second with an animated panel until a mode is ready."""
+        watcher = self.watcher
+        pending = watcher.present_now()
+        last_poll = last_try = 0.0
+        started = time.monotonic()
+        frame = 0
+        try:
+            while True:
+                now = time.monotonic()
+                if now - last_poll >= watcher.interval:
+                    last_poll = now
+                    if watcher.tick() == "attach":
+                        pending = True
+                if pending and now - last_try >= watcher.interval:
+                    last_try = now
+                    choice = choose_transport(self.args, self.ui, watcher, None)
+                    if choice.transport is not None and choice.mode != "manual":
+                        return choice
+                    if choice.transport is not None:
+                        choice.transport.close()
+                    pending = watcher.present_now()
+                lines = ["Waiting for device connection...",
+                         "Plug the target into this phone with OTG."]
+                if now - started >= CONNECT_HINT_AFTER:
+                    lines.append("Not detected? Check your OTG cable and USB settings.")
+                self.ui.wait_frame(f"{self.ui.icon('wait')}CONNECTION WAIT", lines, frame)
+                frame += 1
+                time.sleep(WAIT_TICK)
+        finally:
+            self.ui.wait_end()
+
+    def save_progress(self, screen: str) -> None:
+        """Persist the screen and choices so the next run resumes here."""
+        if self.interactive:
+            save_wizard_progress(self.state_path, screen, self.choices)
+
+    # ----- driver --------------------------------------------------------
+
+    def run(self) -> int:
+        """Run screens until one returns None. Returns the final exit code."""
+        try:
+            while self.screen is not None:
+                if self.interactive and sys.stdout.isatty():
+                    self.ui.clear()
+                self.ui.rule(f"PinCracker-Termux v{VERSION}")
+                self.visited.append(self.screen)
+                try:
+                    nxt = self.handlers[self.screen]()
+                except BackRequested:
+                    nxt = BACK_TARGETS[self.screen]
+                self.screen = nxt
+                if nxt is not None:
+                    self.save_progress(nxt)
+        except (KeyboardInterrupt, EOFError):
+            self.release_transport()
+            self.save_progress(self.screen or "confirm")
+            self.ui.panel("PROGRESS SAVED", [
+                "Stopped on the screen you were on. Nothing is lost.",
+                "Run ./run.sh to continue from that screen.",
+                "Run ./run.sh --resume to skip the wizard.",
+            ], "warn")
+            return 130
+        finally:
+            self.release_transport()
+        if self.paused:
+            self.save_progress("confirm")
+            return 130
+        if self.interactive or self.exit_code in (0, 1):
+            clear_wizard_progress(self.state_path)
+        return self.exit_code
+
+
+def run_search_stage(wiz: Wizard) -> int:
+    """Turn the wizard choices into a session and run the search (screens 6 and 7)."""
+    args, ui, ch = wiz.args, wiz.ui, wiz.choices
+    state_path = wiz.state_path
+    forced = None if ch.mode == "auto" else ch.mode
+    existing = None if (args.fresh or args.no_resume) else Session.load(state_path)
+    if existing is not None and existing.phase == "done" and existing.found_pin:
+        existing = None
+    if existing is not None and existing.pin_length == ch.length:
+        session = existing
+        ui.say(f"Resuming: {session.phase} at index {session.phase_index} "
+               f"({session.attempts} attempts so far).", "success")
+    else:
+        if existing is not None:
+            ui.say(f"Saved session is for {existing.pin_length} digits; "
+                   f"starting a new {ch.length}-digit search.", "warn")
+        session = Session(pin_length=ch.length,
+                          strategy=args.strategy or DEFAULT_STRATEGY,
+                          delay=DEFAULT_DELAY, mode=ch.connected_mode or ch.mode)
+    if args.delay is not None:
+        session.delay = max(0.0, args.delay)
+    if args.strategy is not None:
+        session.strategy = args.strategy
+    session.mode = ch.connected_mode or ch.mode
+    session.save(state_path)
+
+    active_watcher = None if args.no_watch else wiz.watcher
+
+    def reconnect() -> Optional[Transport]:
+        """Re-run detection after a re-plug; return a ready transport or None."""
+        fresh = choose_transport(args, ui, active_watcher, forced)
+        if fresh.transport is None:
+            return None
+        session.mode = fresh.mode
+        session.save(state_path)
+        show_decision(ui, fresh, "RE-DETECTED")
+        return fresh.transport
+
+    transport = wiz.transport
+    wiz.transport = None
+    if transport is None:
+        raise TransportError("no connected transport at the run screen")
+    return finish_run(ui, transport, session, args, state_path, wiz.log_path,
+                      active_watcher, reconnect if active_watcher else None)
+
+
 def run_live(args: argparse.Namespace, ui: BaseUI) -> int:
-    """Real hardware run: watch the cable, auto-select a mode, ask PIN length, search."""
-    existing = None if args.fresh else Session.load()
+    """Real hardware run: the guided wizard, or straight to the search when flags are given."""
+    existing = None if (args.fresh or args.no_resume) else Session.load(args.state_file)
     if existing is not None and existing.phase == "done" and existing.found_pin:
         ui.panel("ALREADY SOLVED", [
             f"Saved session already found PIN: {existing.found_pin}",
@@ -1784,84 +2300,17 @@ def run_live(args: argparse.Namespace, ui: BaseUI) -> int:
         ], "success")
         return 0
 
-    forced = None if args.mode == "auto" else args.mode
-    watcher = UsbWatcher(args.watch_interval, args.adb_path)
-    watch_on = not args.no_watch
-    active_watcher = watcher if watch_on else None
-
-    initial_forced = forced
-    if watch_on and forced is None and not watcher.snapshot():
-        ui.panel("WAITING FOR CABLE", [
-            "Connect the target phone to this phone with the OTG cable.",
-            f"Waiting up to {WAIT_FOR_CABLE:.0f}s, then using manual mode. Ctrl+C quits.",
-        ], "info")
-        if watcher.wait_for_attach(WAIT_FOR_CABLE):
-            ui.say("Cable detected.", "success")
-        else:
-            ui.say(f"No cable after {WAIT_FOR_CABLE:.0f}s — using manual mode.", "warn")
-            initial_forced = "manual"
-    timeout_note = ("no cable arrived during the startup wait; manual candidate list"
-                    if initial_forced == "manual" and forced is None else "")
-
-    choice = choose_transport(args, ui, active_watcher, initial_forced, timeout_note)
-    last_error = ""
-    while choice.transport is None:
-        if not watch_on:
-            ui.panel("CANNOT START MODE", [
-                choice.error,
-                "Try: python pincracker.py --diagnose",
-                "Or force software-only mode: python pincracker.py --mode manual",
-            ], "failure")
-            return 1
-        if choice.error != last_error:  # print each new reason once, not every poll
-            ui.say(f"{choice.mode} not ready: {choice.error.rstrip('.')}. Retrying...", "warn")
-            last_error = choice.error
-        time.sleep(watcher.interval)
-        choice = choose_transport(args, ui, active_watcher, forced, timeout_note)
-    show_decision(ui, choice, "AUTO-DETECT DECISION")
-
-    if existing is None or args.fresh or args.wizard:
-        if args.length is not None:
-            length = args.length
-        else:
-            length = ask_int(ui, "PIN length: 4 / 6 / 8 (default 4): ",
-                             DEFAULT_LENGTH, LENGTHS)
-        session = Session(pin_length=length,
-                          strategy=args.strategy or DEFAULT_STRATEGY,
-                          delay=DEFAULT_DELAY, mode=choice.mode)
-        session.save(STATE_FILE)
-        ui.say(f"Saved to {STATE_FILE}.", "success")
-    else:
-        session = existing
-        ui.say(f"Auto-resuming saved session: {session.phase} at index "
-               f"{session.phase_index} ({session.attempts} attempts logged).", "success")
-
-    # CLI flags always override saved values.
-    if args.length is not None and args.length != session.pin_length:
-        ui.say(f"--length {args.length} overrides saved length {session.pin_length}; "
-               "starting fresh.", "warn")
-        session.pin_length = args.length
-        session.phase = "dictionary"
-        session.phase_index = 0
-    if args.delay is not None:
-        session.delay = max(0.0, args.delay)
-    if args.strategy is not None:
-        session.strategy = args.strategy
-    session.mode = choice.mode
-    session.save(STATE_FILE)
-
-    def reconnect() -> Optional[Transport]:
-        """Re-run detection after a re-plug; return a ready transport or None."""
-        fresh = choose_transport(args, ui, active_watcher, forced)
-        if fresh.transport is None:
-            return None
-        session.mode = fresh.mode
-        session.save(STATE_FILE)
-        show_decision(ui, fresh, "RE-DETECTED")
-        return fresh.transport
-
-    return finish_run(ui, choice.transport, session, args, STATE_FILE, LOG_FILE,
-                      active_watcher, reconnect if watch_on else None)
+    interactive = not (args.mode_explicit or args.length is not None)
+    choices = WizardChoices(mode=args.mode, length=args.length or DEFAULT_LENGTH)
+    start_screen = "welcome"
+    if interactive and args.resume and not args.no_resume:
+        saved = load_wizard_progress(args.state_file)
+        if saved is not None:
+            start_screen, choices = saved
+            ui.say(f"Resuming the wizard at: {start_screen}.", "info")
+    wiz = Wizard(ui, args, args.state_file, args.log_file, interactive=interactive,
+                 choices=choices, start=start_screen)
+    return wiz.run()
 
 
 def print_diagnose(args: argparse.Namespace, ui: BaseUI) -> int:
@@ -2039,14 +2488,90 @@ def _check_ctrl_c() -> CheckResult:
                        "python pincracker.py --self-test")
 
 
+def _check_deps() -> CheckResult:
+    """Imports and requirements.txt packages, reported as one check."""
+    name = "Dependencies (imports and requirements.txt)"
+    imp, req = _check_imports(), _check_requirements()
+    statuses = (imp.status, req.status)
+    worst = "FAIL" if "FAIL" in statuses else "WARN" if "WARN" in statuses else "PASS"
+    fix = next((r.fix for r in (imp, req) if r.status != "PASS" and r.fix), "")
+    return CheckResult(name, worst, f"imports: {imp.reason}; requirements: {req.reason}", fix)
+
+
+def _check_wizard() -> CheckResult:
+    """Every wizard screen renders, input is validated, and "b" keeps the choices."""
+    name = "Wizard screens, input, back-navigation"
+    tmp = Path(tempfile.mkdtemp(prefix="pincracker-wizard-"))
+    problems: list[str] = []
+    try:
+        args = build_parser().parse_args([])
+        args.mode_explicit = False
+        args.state_file = tmp / "session.json"
+        args.log_file = tmp / "attempts.jsonl"
+        def connector(_mode: str) -> Choice:
+            return Choice("manual", "self-test", [], frozenset(),
+                          transport=DryRunTransport("000000"))
+
+        def scripted(answers: list[str]) -> Callable[[str], str]:
+            pending = list(answers)
+
+            def reader(_prompt: str) -> str:
+                if not pending:
+                    raise EOFError
+                return pending.pop(0)
+            return reader
+
+        def make(start: str, answers: list[str], choices: WizardChoices) -> Wizard:
+            return Wizard(PlainUI(color=False), args, args.state_file, args.log_file,
+                          interactive=True, choices=choices, start=start,
+                          reader=scripted(answers), connector=connector,
+                          runner=lambda _wiz: 0)
+
+        sink = io.StringIO()
+        with contextlib.redirect_stdout(sink):
+            # 1. render: ENTER on every screen walks all seven screens in order.
+            walk = make("welcome", [""] * 12, WizardChoices())
+            if walk.run() != 0 or walk.visited != list(SCREENS):
+                problems.append("screens did not render in order")
+            # 2. input validation: bad answers are refused and the good one is kept.
+            check = make("mode", ["9", "5", ""], WizardChoices())
+            check.run()
+            if check.choices.mode != "manual":
+                problems.append("mode menu did not accept 5 after invalid 9")
+            if parse_length_choice("5") is not None or parse_length_choice("6") != 6:
+                problems.append("length parser accepts the wrong values")
+            if parse_yes_no("maybe") is not None or parse_mode_choice("0") is not None:
+                problems.append("yes/no or mode parser accepts invalid input")
+            # 3. back-navigation: "b" on digits goes to wait, and choices survive.
+            held = WizardChoices(mode="manual", length=8)
+            back = make("digits", ["b"], held)
+            back.run()
+            if back.visited[:2] != ["digits", "wait"]:
+                problems.append("b on digits did not return to connection wait")
+            if (back.choices.mode, back.choices.length) != ("manual", 8):
+                problems.append("choices were lost after going back")
+            # 4. Ctrl+C-style stop: progress is saved on the screen being shown.
+            saved = load_wizard_progress(args.state_file)
+            if saved is None or saved[0] != "wait" or saved[1].length != 8:
+                problems.append("wizard progress was not saved on stop")
+    except (OSError, ValueError, KeyError) as exc:
+        problems.append(f"unexpected error: {exc}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if problems:
+        return CheckResult(name, "FAIL", "; ".join(problems),
+                           "python pincracker.py (run the wizard once to see the error)")
+    return CheckResult(name, "PASS", "7 screens render, input is checked, b keeps choices")
+
+
 SELF_TESTS: tuple[tuple[str, Callable[[], CheckResult]], ...] = (
     ("Python >= 3.11", _check_python),
-    ("Imports (rich or stdlib fallback)", _check_imports),
+    ("Dependencies (imports and requirements.txt)", _check_deps),
     ("adb binary", _check_adb),
     ("state/ and logs/ writable", _check_dirs),
-    ("requirements.txt packages", _check_requirements),
     ("Dry-run simulation", _check_dry_run),
     ("State save and re-read", _check_state),
+    ("Wizard screens, input, back-navigation", _check_wizard),
     ("Ctrl-C (SIGINT) handler", _check_ctrl_c),
 )
 
@@ -2072,10 +2597,12 @@ def run_self_test(args: argparse.Namespace) -> int:
         style = status_style[result.status]
         print(ui.paint(f"{ui.symbol(status_sym[result.status])} {result.status:<4}  "
                        f"{result.name}", style))
-        print(f"       {result.reason}")
+        for line in textwrap.wrap(result.reason, MAX_WIDTH - 7) or [""]:
+            print(f"       {line}")
         if result.status == "FAIL":
             failures += 1
-            print(ui.paint(f"       Fix: {result.fix}", "failure"))
+            for line in textwrap.wrap(f"Fix: {result.fix}", MAX_WIDTH - 7):
+                print(ui.paint(f"       {line}", "failure"))
     print()
     if failures:
         ui.say(f"{failures} check(s) failed. Fix the items above, then run "
@@ -2088,6 +2615,10 @@ def run_self_test(args: argparse.Namespace) -> int:
 def main(argv: Optional[list[str]] = None) -> int:
     """Entry point: self-test, diagnose, dry-run, or a live watched run."""
     args = build_parser().parse_args(argv)
+    args.mode_explicit = args.mode is not None
+    args.mode = args.mode or "auto"
+    args.state_file = Path(args.state_path) if args.state_path else STATE_FILE
+    args.log_file = Path(args.log_path) if args.log_path else LOG_FILE
     with contextlib.suppress(AttributeError, ValueError):
         sys.stdout.reconfigure(errors="replace")  # never crash on odd glyphs
     STATE_DIR.mkdir(parents=True, exist_ok=True)
