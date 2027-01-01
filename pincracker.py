@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -27,6 +28,12 @@ import sys
 import tempfile
 import textwrap
 import time
+try:
+    import termios
+    import tty
+except ImportError:  # Windows: single-key input is unavailable; waiting still works
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -49,7 +56,6 @@ DRY_LOG_FILE = LOGS_DIR / "dry-run.jsonl"
 
 # Cable watcher (auto-detect on plug-in).
 WATCH_INTERVAL = 1.0          # seconds between polls (also the debounce unit)
-WAIT_FOR_CABLE = 30.0         # startup: wait this long for a cable before manual
 PROBE_TIMEOUT = 3.0           # timeout for each external probe command
 SYSFS_USB = Path("/sys/bus/usb/devices")
 USB_NODE_RE = re.compile(r"^\d+-[\d.]+$")   # device nodes, not root hubs/interfaces
@@ -402,16 +408,9 @@ class PlainUI:
         """Return a title prefix; emoji are skipped to keep column widths exact."""
         return ""
 
-    def wait_frame(self, title: str, lines: list[str], frame: int) -> None:
-        """Show the connection-wait panel; reprints only when its text changes."""
-        key = (title, tuple(lines))
-        if getattr(self, "_last_wait", None) != key:
-            self._last_wait = key
-            self.panel(title, lines, "info")
-
-    def wait_end(self) -> None:
-        """Forget the last wait frame so the next wait starts fresh."""
-        self._last_wait = None
+    def wait_view(self) -> "PlainWaitView":
+        """Return the in-place view used by the connection-wait screen."""
+        return PlainWaitView(tty=sys.stdout.isatty(), unicode_ok=self.unicode_ok)
 
     def milestone(self, attempts: int, label: str) -> None:
         """Print the small success-lite confirmation line."""
@@ -455,6 +454,34 @@ class PlainUI:
 BaseUI = PlainUI  # name used by type hints across the file
 
 if HAS_RICH:
+    class RichWaitView:
+        """Live panel for the connection wait: redrawn in place, never flickers."""
+
+        def __init__(self, console: Console) -> None:
+            self.live = Live(Text(""), console=console, refresh_per_second=4,
+                             transient=False, auto_refresh=False)
+            self.started = False
+            self._last: list[str] = []
+
+        def draw(self, lines: list[str]) -> None:
+            """Update the panel; refresh only when the text actually changed."""
+            if lines == self._last:
+                return
+            self._last = list(lines)
+            panel = Panel(Text("\n".join(lines)), title="CONNECTION WAIT", title_align="left",
+                          border_style="cyan", width=self.live.console.width,
+                          box=rich_box.ROUNDED)
+            if not self.started:
+                self.live.start()
+                self.started = True
+            self.live.update(panel, refresh=True)
+
+        def close(self) -> None:
+            """Stop the live display and keep the last frame on screen."""
+            if self.started:
+                self.live.stop()
+                self.started = False
+
     class RichUI(PlainUI):
         """Rich-powered UI: panels, tables, a Live progress display, and colors."""
 
@@ -517,6 +544,10 @@ if HAS_RICH:
             body = Group(Text(s["label"], style="bold yellow"), bar, Text(""), grid)
             return Panel(body, title="Search", title_align="left", border_style="yellow",
                          width=self.width, box=rich_box.ROUNDED)
+
+        def wait_view(self) -> "RichWaitView":
+            """Return a rich Live view for the connection-wait screen."""
+            return RichWaitView(self.console)
 
         def progress_start(self, total: int, done: int = 0, label: str = "") -> None:
             self._state = {"total": total, "done": done, "label": label or "search",
@@ -1797,8 +1828,17 @@ BACK_TARGETS: dict[str, str] = {
 }
 BACK_KEY = "0"   # number 0 goes back on every wizard menu
 FOOTER = "0 = back | Ctrl+C = save and quit"
-CONNECT_HINT_AFTER = 30.0     # seconds before the "check your OTG cable" hint appears
-WAIT_TICK = 0.25              # animation frame interval on the connection screen
+KEY_TICK = 0.1                # seconds between key checks while waiting (stays responsive)
+STATUS_SECONDS = 8.0          # how long the [s] status snapshot stays on the wait screen
+SPINNER_UNICODE = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPINNER_ASCII = "|/-\\"
+PROBE_LABEL = {   # what each wait mode probes; auto runs the layered cable probes
+    "auto": "termux-usb · adb · /sys",
+    "adb": "adb",
+    "ble-hid": "bluetooth",
+    "usb-hid": "serial · /sys",
+    "manual": "none (manual)",
+}
 WIZARD_FILE = "wizard.json"   # saved next to the state file
 
 MODE_MENU: tuple[tuple[str, str, str], ...] = (
@@ -1820,6 +1860,106 @@ WHAT_IT_DOES: tuple[str, ...] = (
     "Tries common PINs first, then every combination.",
     "Saves progress after each try, so you can resume.",
 )
+
+
+class PlainWaitView:
+    """Draws the wait panel in place (ANSI cursor moves); redraws only on change."""
+
+    def __init__(self, tty: bool, unicode_ok: bool) -> None:
+        self.tty = tty
+        self.unicode_ok = unicode_ok
+        self._height = 0
+        self._last: list[str] = []
+
+    def draw(self, lines: list[str]) -> None:
+        """Print the panel, replacing the previous copy when writing to a terminal."""
+        if lines == self._last:
+            return
+        self._last = list(lines)
+        if self.tty:
+            if self._height:
+                sys.stdout.write(f"\033[{self._height}A")   # back up over the old panel
+            sys.stdout.write("\033[J" + "\n".join(lines) + "\n")
+            sys.stdout.flush()
+            self._height = len(lines)
+        elif not self._height:   # not a terminal: print once, never flood the log
+            print("\n".join(lines))
+            self._height = len(lines)
+
+    def close(self) -> None:
+        """Nothing to tear down; the last frame stays on screen."""
+
+
+class KeyReader:
+    """Reads single key presses without ENTER on a terminal; inert otherwise."""
+
+    def __init__(self) -> None:
+        self.fd: Optional[int] = None
+        self._saved: Any = None
+
+    def __enter__(self) -> "KeyReader":
+        if termios is not None and sys.stdin.isatty():
+            self.fd = sys.stdin.fileno()
+            self._saved = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.fd is not None:
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self._saved)
+            self.fd = None
+
+    def poll(self, timeout: float) -> str:
+        """Return the key pressed within ``timeout`` seconds (lower case), or ""."""
+        if self.fd is None:
+            time.sleep(timeout)
+            return ""
+        ready, _, _ = select.select([self.fd], [], [], timeout)
+        if not ready:
+            return ""
+        return os.read(self.fd, 1).decode("ascii", "ignore").lower()
+
+
+def mmss(seconds: float) -> str:
+    """Format a wait time as MM:SS, or H:MM:SS after an hour (no upper limit)."""
+    total = int(seconds)
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes:02d}:{secs:02d}"
+
+
+def wait_screen_lines(mode: str, elapsed: float, polls: int, result: str,
+                      probes: list["Probe"], show_status: bool,
+                      unicode_ok: bool) -> list[str]:
+    """Text of the connection-wait panel: spinner, timer, probes, hints, footer."""
+    def pick(text: str) -> str:
+        return text if unicode_ok else text.replace("·", "|")
+
+    spin = SPINNER_UNICODE if unicode_ok else SPINNER_ASCII
+    info = "ℹ " if unicode_ok else "- "
+    lines = [
+        f"{spin[polls % len(spin)]} Waiting for device connection...",
+        f"{'⏱ ' if unicode_ok else ''}Waiting: {mmss(elapsed)}",
+        f"{'🔍 ' if unicode_ok else ''}Probing: {pick(PROBE_LABEL.get(mode, mode))}",
+        f"Mode: {mode}",
+        "",
+        f"{info}Connect the target phone with an OTG cable",
+        f"{info}Make sure the cable is seated firmly",
+        f"{info}Try flipping the USB-C connector if not detected",
+    ]
+    if show_status:
+        lines += ["", "Status snapshot", f"Attempts to connect: {polls}",
+                  f"Last result: {clip(result, 36)}"]
+        lines += [f"  {probe.mode}: {'ready' if probe.ok else clip(probe.detail, 30)}"
+                  for probe in probes]
+    lines += ["", pick("Press [1] to cancel · [c] to change mode"),
+              "Press [s] for a status snapshot"]
+    return lines
+
+
+def parse_continue(raw: str) -> Optional[bool]:
+    """Accept only menu number 1 (continue)."""
+    return True if raw.strip() == "1" else None
 
 
 class BackRequested(Exception):
@@ -1965,7 +2105,7 @@ class Wizard:
         self.paused = False
         self.transport: Optional[Transport] = None
         self.reader = reader or (lambda prompt: ui.ask(prompt, "", eof_raises=True))
-        self.connector = connector or self.connect
+        self.connector = connector or self.probe_once
         self.runner = runner or run_search_stage
         self.watcher = UsbWatcher(args.watch_interval, args.adb_path)
         self.handlers: dict[str, Callable[[], Optional[str]]] = {
@@ -2036,41 +2176,25 @@ class Wizard:
         return "wait"
 
     def screen_wait(self) -> Optional[str]:
-        """Screen 3: wait for the device, verify it, then show the green confirmation."""
+        """Screen 3: wait with no time limit for a device, then show the confirmation."""
         self.release_transport()
-        mode = self.choices.mode
-        if mode == "auto":
-            if self.interactive:
-                self.ui.say("Looking for the target on the OTG cable...", "progress")
-        else:
-            self.render_hardware_instructions(mode)
-            if self.interactive:
-                self.press_enter("Hardware attached? Press ENTER to verify")
-        last_error = ""
-        while True:
-            choice = self.connector(mode)
-            if choice.transport is not None:
-                break
-            error = choice.error.rstrip(".") or "not ready"
-            if error != last_error:
-                self.ui.say(f"Not ready: {error}.", "warn")
-                last_error = error
-            if self.interactive:
-                self.press_enter("Press ENTER to retry (0 to go back)")
-            else:
-                time.sleep(self.watcher.interval)
+        choice, waited = self.wait_for_device(self.choices.mode)
         self.transport = choice.transport
         self.choices.connected_mode = choice.mode
         self.choices.device = (describe_device(sorted(choice.devices)[0])
                                if choice.devices else "target (not on watcher)")
         self.choices.reason = choice.reason
         if self.interactive:
+            self.ui.clear()
+            glyph = "🔌 " if self.ui.unicode_ok else ""
             self.ui.panel(f"{self.ui.icon('connect')}CONNECTED", [
                 f"Device: {self.choices.device}",
                 f"Mode:   {choice.mode}",
                 f"Why:    {choice.reason}",
+                f"{glyph}Connected after {mmss(waited)}",
             ], "success")
-            self.press_enter("Press ENTER to continue")
+            self.ask_valid("Press [1] to continue: ", "1", parse_continue,
+                           "Type 1 to continue.")
         return "digits"
 
     def screen_digits(self) -> Optional[str]:
@@ -2139,58 +2263,59 @@ class Wizard:
             self.transport.close()
             self.transport = None
 
-    def render_hardware_instructions(self, mode: str) -> None:
-        """Explain what the target needs for the chosen hardware mode."""
-        needs = {
-            "adb": "Target needs USB debugging ON and authorised.",
-            "usb-hid": "Pico firmware must be flashed and wired (see README).",
-            "ble-hid": "Target must be paired over Bluetooth.",
-            "manual": "No hardware needed; you type each candidate.",
-        }
-        self.ui.panel(f"{self.ui.icon('wait')}CONNECTION WAIT", [
-            "Connect the target to this phone with the OTG cable.",
-            f"Mode: {mode}",
-            needs.get(mode, ""),
-        ], "warn")
-
-    def connect(self, mode: str) -> Choice:
-        """Return a ready Choice for ``mode``; ``auto`` keeps polling until one is found."""
+    def probe_once(self, mode: str) -> Choice:
+        """Run one detection pass. In auto mode the manual fallback counts as not ready."""
         if mode != "auto":
             return choose_transport(self.args, self.ui, self.watcher, mode,
                                     "selected in the wizard")
-        return self.connect_auto()
+        choice = choose_transport(self.args, self.ui, self.watcher, None)
+        if choice.transport is not None and choice.mode == "manual":
+            choice.transport.close()
+            return Choice(choice.mode, choice.reason, choice.probes, choice.devices,
+                          None, choice.error or "no device found yet")
+        return choice
 
-    def connect_auto(self) -> Choice:
-        """Poll the cable every second with an animated panel until a mode is ready."""
-        watcher = self.watcher
-        pending = watcher.present_now()
-        last_poll = last_try = 0.0
+    def wait_for_device(self, mode: str) -> tuple[Choice, float]:
+        """Wait with NO time limit for a ready device; return it with the wait time.
+
+        Exits only by a ready device, or a user request: [1], [c] or Ctrl+C,
+        which raise BackRequested (back to mode select). Elapsed time never
+        ends the wait, and the wake lock held by main() is untouched.
+        """
         started = time.monotonic()
-        frame = 0
-        try:
+        if not self.interactive:
             while True:
-                now = time.monotonic()
-                if now - last_poll >= watcher.interval:
-                    last_poll = now
-                    if watcher.tick() == "attach":
-                        pending = True
-                if pending and now - last_try >= watcher.interval:
-                    last_try = now
-                    choice = choose_transport(self.args, self.ui, watcher, None)
-                    if choice.transport is not None and choice.mode != "manual":
-                        return choice
-                    if choice.transport is not None:
-                        choice.transport.close()
-                    pending = watcher.present_now()
-                lines = ["Waiting for device connection...",
-                         "Plug the target into this phone with OTG."]
-                if now - started >= CONNECT_HINT_AFTER:
-                    lines.append("Not detected? Check your OTG cable and USB settings.")
-                self.ui.wait_frame(f"{self.ui.icon('wait')}CONNECTION WAIT", lines, frame)
-                frame += 1
-                time.sleep(WAIT_TICK)
+                choice = self.connector(mode)
+                if choice.transport is not None:
+                    return choice, time.monotonic() - started
+                time.sleep(self.watcher.interval)
+        view = self.ui.wait_view()
+        keys = KeyReader()
+        polls = 0
+        next_poll = started
+        result, probes, status_until = "not checked yet", [], 0.0
+        try:
+            with keys:
+                while True:
+                    now = time.monotonic()
+                    if now >= next_poll:
+                        next_poll = now + self.watcher.interval
+                        polls += 1
+                        choice = self.connector(mode)
+                        if choice.transport is not None:
+                            return choice, time.monotonic() - started
+                        result, probes = choice.error or "no device found yet", choice.probes
+                    view.draw(wait_screen_lines(mode, now - started, polls, result, probes,
+                                                now < status_until, self.ui.unicode_ok))
+                    key = keys.poll(KEY_TICK)
+                    if key in ("1", "c", "\x03"):   # \x03 = Ctrl+C when the tty passes it through
+                        raise BackRequested()
+                    if key == "s":
+                        status_until = time.monotonic() + STATUS_SECONDS
+        except KeyboardInterrupt:
+            raise BackRequested() from None
         finally:
-            self.ui.wait_end()
+            view.close()
 
     def save_progress(self, screen: str) -> None:
         """Persist the screen and choices so the next run resumes here."""
