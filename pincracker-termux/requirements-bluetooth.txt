@@ -1,6 +1,0 @@
-# Optional Mode B (Bluetooth HID) extras.
-# bleak is pure Python but its Linux/BlueZ backend needs dbus-fast, which may
-# require a build toolchain on Termux aarch64. Modes A, C and D do not need it.
-bleak==0.22.3
-# Optional Classic Bluetooth HID (L2CAP) backend; needs libbluetooth headers.
-# pip install pybluez==0.30
